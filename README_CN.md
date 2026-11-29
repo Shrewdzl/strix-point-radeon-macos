@@ -8,7 +8,7 @@
 
 本仓库为**纯源码发布（零预编译二进制、零 OEM VBIOS、零 Apple 专有文件、零特定主板/CPU/EFI 绑定）**，仅包含 GPU 内核扩展、用户态拉起 / HDMI / VCN / Metal 组件、固件拉取脚本、统一构建脚本与幂等安装器。
 
-> **预编译包与完整参考 EFI**：可直接从 [GitHub Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases) 下载开箱即用的发布包。如果你还需要完整的可移植 Strix Point OpenCore EFI、ACPI 模板、声卡/Wi-Fi/蓝牙补丁及 S4 休眠参考配置，请参阅 [Shrewdzl/strix-point-macos26](https://github.com/Shrewdzl/strix-point-macos26/blob/main/README_CN.md)。
+> **预编译包与完整参考 EFI**：可直接从 [GitHub Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases) 下载开箱即用的发布包。如果你还需要完整的 OpenCore EFI、ACPI 模板、声卡/Wi-Fi/蓝牙补丁及 S4 休眠参考配置（含开箱即用的机械革命 星耀 14 EFI 与跨品牌 Strix Point 通用模板），请参阅 [机械革命 星耀 14 EFI（`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`）](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI/blob/main/README_CN.md)。
 
 > **许可证声明**：本项目采用**多许可证结构**。其中 `kernel/PhxAccel/` 与 `userspace/NVMTLDriver/` 派生自 NullMoth 的 macOS 驱动，遵循 **PolyForm Noncommercial License 1.0.0**（**仅限非商业用途**）。详见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
@@ -40,7 +40,7 @@
 
 ## 必备前置条件
 
-在 macOS 26（x86_64）上安装或启动本驱动栈之前，你的 OpenCore EFI **必须**满足以下条件（如需完整可移植的 Strix Point 参考 EFI，请参阅 [Shrewdzl/strix-point-macos26](https://github.com/Shrewdzl/strix-point-macos26/blob/main/README_CN.md)）：
+在 macOS 26（x86_64）上安装或启动本驱动栈之前，你的 OpenCore EFI **必须**满足以下条件（如需机械革命 星耀 14 EFI 或可移植 Strix Point 参考模板，请参阅 [机械革命 星耀 14 EFI（`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`）](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI/blob/main/README_CN.md)）：
 
 1. 将 **`PhxBringup.kext`** 放入 `EFI/OC/Kexts/` 并在 `config.plist`（`Kernel -> Add`）中启用。
 2. 确保已加载 **`Lilu.kext`** 与 **`AMFIPass.kext`**（需在 GPU 用户态拉起前加载）。

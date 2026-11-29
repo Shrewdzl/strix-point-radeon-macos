@@ -5,11 +5,11 @@
 本指南涵盖**从预编译发布包一键安装**以及**从零开始全量源码构建**两套完整流程。
 
 - **预编译发布包下载**：<https://github.com/Shrewdzl/strix-point-radeon-macos/releases>
-- **完整 Strix Point 参考 EFI 与外设适配**：<https://github.com/Shrewdzl/strix-point-macos26/blob/main/README_CN.md>
+- **机械革命 星耀 14 EFI 与 Strix Point 参考外设适配**：[机械革命 星耀 14 EFI（`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`）](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI/blob/main/README_CN.md)
 
 ## 第一部分：准备 OpenCore EFI
 
-无论你是从发布包安装还是本地编译，OpenCore EFI 都必须满足以下要求（如需完整可移植的 Strix Point OpenCore EFI 模板、ACPI SSDT 以及声卡/Wi-Fi/蓝牙/S4 参考配置，请参阅 [Shrewdzl/strix-point-macos26](https://github.com/Shrewdzl/strix-point-macos26/blob/main/README_CN.md)）：
+无论你是从发布包安装还是本地编译，OpenCore EFI 都必须满足以下要求（如需机械革命 星耀 14 EFI、可移植 Strix Point OpenCore EFI 模板、ACPI SSDT 以及声卡/Wi-Fi/蓝牙/S4 参考配置，请参阅 [机械革命 星耀 14 EFI（`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`）](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI/blob/main/README_CN.md)）：
 
 1. 将 `PhxBringup.kext` 复制到 `EFI/OC/Kexts/PhxBringup.kext`，并在 `config.plist -> Kernel -> Add` 中启用。
 2. 确认已放置并启用 `Lilu.kext` 与 `AMFIPass.kext`。

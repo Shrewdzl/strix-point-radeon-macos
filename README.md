@@ -8,7 +8,7 @@ Standalone open-source macOS 26 (Tahoe) GPU driver stack for **AMD Radeon 880M /
 
 This repository is **pure source code (zero compiled binaries, zero OEM VBIOS, zero Apple files, zero CPU/EFI board lock-in)**. It packages only the GPU kernel extensions, userspace bring-up/HDMI/VCN/Metal stack, firmware fetcher, unified builder, and idempotent installer.
 
-> **Prebuilt Packages & Full Reference EFI**: Download ready-to-install release archives from [GitHub Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases). If you also need a full portable Strix Point OpenCore EFI, ACPI templates, audio/Wi-Fi/Bluetooth patches, and S4 sleep reference, see [Shrewdzl/strix-point-macos26](https://github.com/Shrewdzl/strix-point-macos26).
+> **Prebuilt Packages & Full Reference EFI**: Download ready-to-install release archives from [GitHub Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases). If you also need a full OpenCore EFI, ACPI templates, audio/Wi-Fi/Bluetooth patches, and S4 sleep reference (with a ready-to-boot MECHREVO XingYao 14 EFI plus portable Strix Point templates), see [MECHREVO XingYao 14 EFI (`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`)](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI).
 
 > **License Notice**: This project uses a **multi-license structure**. `kernel/PhxAccel/` and `userspace/NVMTLDriver/` are derived from NullMoth's macOS driver and are governed by **PolyForm Noncommercial License 1.0.0** (**noncommercial use only**). See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
@@ -40,7 +40,7 @@ The table below explicitly distinguishes **real-hardware verified** items (teste
 
 ## Mandatory Prerequisites
 
-Before installing or booting this driver stack on macOS 26 (x86_64), your OpenCore EFI **must** provide (need a full portable Strix Point reference EFI? See [Shrewdzl/strix-point-macos26](https://github.com/Shrewdzl/strix-point-macos26)):
+Before installing or booting this driver stack on macOS 26 (x86_64), your OpenCore EFI **must** provide (need the MECHREVO XingYao 14 EFI or a portable Strix Point reference template? See [MECHREVO XingYao 14 EFI (`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`)](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI)):
 
 1. **`PhxBringup.kext`** added to `EFI/OC/Kexts/` and enabled in `config.plist` (`Kernel -> Add`).
 2. **`Lilu.kext`** and **`AMFIPass.kext`** (loaded before GPU user-space bring-up).

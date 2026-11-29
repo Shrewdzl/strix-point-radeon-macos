@@ -5,11 +5,11 @@ English | [简体中文](INSTALL_CN.md)
 This guide covers both **installing from a prebuilt release package** and **building the entire stack from source**.
 
 - **Prebuilt Release Downloads**: <https://github.com/Shrewdzl/strix-point-radeon-macos/releases>
-- **Full Strix Point Reference EFI & Peripherals**: <https://github.com/Shrewdzl/strix-point-macos26>
+- **MECHREVO XingYao 14 EFI & Strix Point Reference Peripherals**: [MECHREVO XingYao 14 EFI (`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`)](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI)
 
 ## Part 1: Prepare Your OpenCore EFI
 
-Regardless of whether you install from a release package or build locally, your OpenCore EFI requires (for a complete portable Strix Point OpenCore EFI template, ACPI SSDTs, and audio/Wi-Fi/Bluetooth/S4 reference, see [Shrewdzl/strix-point-macos26](https://github.com/Shrewdzl/strix-point-macos26)):
+Regardless of whether you install from a release package or build locally, your OpenCore EFI requires (for the MECHREVO XingYao 14 EFI, portable Strix Point OpenCore EFI template, ACPI SSDTs, and audio/Wi-Fi/Bluetooth/S4 reference, see [MECHREVO XingYao 14 EFI (`Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI`)](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI)):
 
 1. Copy `PhxBringup.kext` into `EFI/OC/Kexts/PhxBringup.kext` and add it to `config.plist -> Kernel -> Add`.
 2. Ensure `Lilu.kext` and `AMFIPass.kext` are present and enabled.
