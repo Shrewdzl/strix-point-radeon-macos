@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StrixArc Contributors <contributors@strixarc.local>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH 12/12] util/disk_cache: avoid getegid() syscall under macOS WebKit GPU sandbox
+
+On macOS, WebKit GPU sandbox profiles deny SYS_getegid, causing getegid()
+to return -1 while getgid() returns the real group ID. Mesa's
+disk_cache_enabled() then interprets getegid() != getgid() as a setgid
+process and permanently disables the on-disk shader cache for Safari and
+WebKit-backed applications.
+
+Keep the geteuid() != getuid() privilege check intact and skip the
+getegid() call on Apple platforms so the disk cache remains enabled inside
+sandboxed WebKit GPU processes.
+---
+ src/util/disk_cache.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 0000000..1111111 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -155,8 +155,10 @@ disk_cache_enabled(void)
+    if (geteuid() != getuid())
+       return false;
+ 
++#if !defined(__APPLE__)
+    if (getegid() != getgid())
+       return false;
++#endif
+ 
+    if (debug_get_bool_option("MESA_SHADER_CACHE_DISABLE", false))
+       return false;
+-- 
+2.56.0

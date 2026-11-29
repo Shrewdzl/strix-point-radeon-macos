@@ -1,0 +1,16 @@
+# phxboot: Metal for every app; WindowServer composites on the GPU (armed only)
+-mediaanalysisd
+-photoanalysisd
+-intelligenceplatformd
+-duetexpertd
+-suggestd
+-corespotlightd
+-WallpaperVideoExtension
+-WallpaperAgent
+-ScreenTimeWidgetExtension
+-efilogin-helper
+-ScreenSaverEngine
+-Installer Progress
+-loginwindow
+*
+!WindowServer

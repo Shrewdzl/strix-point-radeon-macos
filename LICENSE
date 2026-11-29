@@ -1,0 +1,35 @@
+# Strix Point Radeon macOS — Multi-License Structure
+
+This repository combines original macOS Radeon 880M/890M (RDNA 3.5 / GFX1150) driver work with components derived from StrixArc, nullarc, NullMoth Systems, Cobalt64, Mesa, and Linux amdgpu. Each subsystem retains its upstream license as listed below. Full license texts are included under [`licenses/`](licenses/).
+
+## Component License Map
+
+| Path / Component | License | Full Text |
+|---|---|---|
+| `kernel/PhxBringup/`, `kernel/StrixAMDFB/`, `common/`, `userspace/phxctl/`, `userspace/fwplan/`, `userspace/mesboot/`, `userspace/vkshim/`, `userspace/phxwake_fast/`, `userspace/phxhdmi/`, `userspace/regdump96/`, `userspace/libvcnvt/`, `userspace/vcn_settle/`, `userspace/icon_warmup/`, `userspace/StrixVCNDecoder/`, `scripts/`, `launchd/`, `optional/`, `tools/`, `build-all.sh`, `install.sh` | MIT or (at your option) GPL-2.0-only | [`licenses/MIT.txt`](licenses/MIT.txt), [`licenses/GPL-2.0-only.txt`](licenses/GPL-2.0-only.txt) |
+| `kernel/PhxAccel/`, `userspace/NVMTLDriver/` (derived from NullMoth's macOS driver) | PolyForm Noncommercial License 1.0.0 (**Noncommercial use only**) | [`licenses/PolyForm-Noncommercial-1.0.0.txt`](licenses/PolyForm-Noncommercial-1.0.0.txt) |
+| `userspace/mesa-patches/` | MIT (Mesa 3D Graphics Library) | [`licenses/MIT.txt`](licenses/MIT.txt) |
+| `userspace/ffmpeg-build/` | LGPL-2.1-or-later | [`licenses/LGPL-2.1-or-later.txt`](licenses/LGPL-2.1-or-later.txt) |
+| Linux `amdgpu` register/header definitions (`userspace/mesboot/mes_v11_api_def.h`, `userspace/mesboot/csb_gfx11.h`) | MIT (Copyright Advanced Micro Devices, Inc.) | [`licenses/MIT.txt`](licenses/MIT.txt) |
+
+## PolyForm Noncommercial 1.0.0 Required Notice
+
+The components derived from NullMoth (`kernel/PhxAccel/` and `userspace/NVMTLDriver/`) are licensed strictly for **noncommercial purposes only** under [`licenses/PolyForm-Noncommercial-1.0.0.txt`](licenses/PolyForm-Noncommercial-1.0.0.txt). Any redistribution in source or binary form must preserve those license terms and the following required notice:
+
+```text
+Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+```
+
+## Runtime & External Dependencies (Not Shipped as Binaries in Source Repo)
+
+This source repository contains **zero compiled binaries, zero Apple proprietary files, and zero OEM VBIOS/firmware dumps**.
+
+Prebuilt release archives or user-built installations combine additional upstream runtime binaries governed by their respective licenses (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)):
+
+- `libnvmtl_translate.dylib`: LGPL-3.0-or-later ([`licenses/LGPL-3.0-or-later.txt`](licenses/LGPL-3.0-or-later.txt), [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt))
+- `air-runtime/libLLVM.dylib`: Apache-2.0 WITH LLVM-exception ([`licenses/LLVM-LICENSE.txt`](licenses/LLVM-LICENSE.txt))
+- `air-runtime/libzstd.1.dylib`: BSD-3-Clause / GPL-2.0 ([`licenses/ZSTD-LICENSE.txt`](licenses/ZSTD-LICENSE.txt), [`licenses/ZSTD-COPYING.txt`](licenses/ZSTD-COPYING.txt))
+- `libvulkan.1.dylib` (Khronos Vulkan Loader, when installed separately): Apache-2.0 ([`licenses/Apache-2.0.txt`](licenses/Apache-2.0.txt))
+- `libvulkan_radeon.dylib` (Mesa RADV): MIT ([`licenses/MIT.txt`](licenses/MIT.txt))
+- FFmpeg 8 shared libraries & CLI tools: LGPL-2.1-or-later ([`licenses/LGPL-2.1-or-later.txt`](licenses/LGPL-2.1-or-later.txt)) + SDL2 zlib ([`licenses/Zlib-SDL2.txt`](licenses/Zlib-SDL2.txt))
+- AMD GPU microcode (`*.bin`, fetched directly by user via `scripts/fetch-amdgpu-fw.sh`): AMD binary redistribution license ([`licenses/LICENSE.amdgpu.txt`](licenses/LICENSE.amdgpu.txt))

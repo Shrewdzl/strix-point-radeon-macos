@@ -1,0 +1,16 @@
+.DS_Store
+dist/
+build/
+*.o
+*.a
+*.dylib
+*.so
+*.bin
+*.kext/
+*.bundle/
+*.zip
+*.tar.gz
+*.tgz
+__pycache__/
+*.pyc
+._*
