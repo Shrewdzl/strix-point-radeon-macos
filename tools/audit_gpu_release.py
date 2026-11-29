@@ -316,8 +316,24 @@ def check_licenses(repo_root):
 
 def check_docs_and_phxdebug(repo_root):
     findings = []
-    doc_names = ("README.md", "INSTALL.md", "PORTING.md", "LICENSE", "THIRD_PARTY_NOTICES.md")
-    phxdebug_docs = ("README.md", "INSTALL.md", "PORTING.md")
+    doc_names = (
+        "README.md",
+        "README_CN.md",
+        "INSTALL.md",
+        "INSTALL_CN.md",
+        "PORTING.md",
+        "PORTING_CN.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+    )
+    phxdebug_docs = (
+        "README.md",
+        "README_CN.md",
+        "INSTALL.md",
+        "INSTALL_CN.md",
+        "PORTING.md",
+        "PORTING_CN.md",
+    )
     known_prefixes = (
         "common/",
         "kernel/",
@@ -331,8 +347,11 @@ def check_docs_and_phxdebug(repo_root):
     )
     top_files = {
         "README.md",
+        "README_CN.md",
         "INSTALL.md",
+        "INSTALL_CN.md",
         "PORTING.md",
+        "PORTING_CN.md",
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
         "build-all.sh",

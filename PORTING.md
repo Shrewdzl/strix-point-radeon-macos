@@ -1,5 +1,7 @@
 # Cross-Brand Porting & Troubleshooting Guide
 
+English | [简体中文](PORTING_CN.md)
+
 This guide helps adapt `strix-point-radeon-macos` to non-reference **Strix Point (Radeon 880M / 890M)** laptops and **Mini PCs** with different UMA sizes, displays, backlights, and HDMI wiring.
 
 ## 1. UMA Carve-Out Sizing (`512 MiB` – `8 GiB+`)

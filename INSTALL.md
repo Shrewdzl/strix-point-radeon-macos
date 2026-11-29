@@ -1,5 +1,7 @@
 # Installation & Build Guide
 
+English | [简体中文](INSTALL_CN.md)
+
 This guide covers both **installing from a prebuilt release package** and **building the entire stack from source**.
 
 - **Prebuilt Release Downloads**: <https://github.com/Shrewdzl/strix-point-radeon-macos/releases>
