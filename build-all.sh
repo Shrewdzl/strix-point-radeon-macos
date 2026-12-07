@@ -134,4 +134,4 @@ echo "  2. libvulkan_radeon.dylib     : requires Mesa f5cb8ee0 + Cobalt64 Darwin
 echo "  3. FFmpeg 8 shared libraries  : requires FFmpeg 8.1.2 + SDL2 2.32.10 + userspace/ffmpeg-build/build-ffmpeg.sh"
 echo "  4. StrixVCNDecoder.bundle     : requires FFmpeg 8 libavcodec.62 + libavutil.60 (see userspace/StrixVCNDecoder/build.sh)"
 echo "  5. StrixVCNEncoder.bundle     : requires FFmpeg 8 libavcodec.62 + libavutil.60 (see userspace/StrixVCNEncoder/build.sh)"
-echo "See INSTALL.md for building these from source or installing a prebuilt release package."
+echo "See docs/BUILD.md for building these from source or docs/INSTALL.md for installing a prebuilt release package."

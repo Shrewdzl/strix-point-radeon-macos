@@ -319,20 +319,20 @@ def check_docs_and_phxdebug(repo_root):
     doc_names = (
         "README.md",
         "README_CN.md",
-        "INSTALL.md",
-        "INSTALL_CN.md",
-        "PORTING.md",
-        "PORTING_CN.md",
+        "docs/INSTALL.md",
+        "docs/INSTALL_CN.md",
+        "docs/PORTING.md",
+        "docs/PORTING_CN.md",
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
     )
     phxdebug_docs = (
         "README.md",
         "README_CN.md",
-        "INSTALL.md",
-        "INSTALL_CN.md",
-        "PORTING.md",
-        "PORTING_CN.md",
+        "docs/INSTALL.md",
+        "docs/INSTALL_CN.md",
+        "docs/PORTING.md",
+        "docs/PORTING_CN.md",
     )
     known_prefixes = (
         "common/",
@@ -348,10 +348,10 @@ def check_docs_and_phxdebug(repo_root):
     top_files = {
         "README.md",
         "README_CN.md",
-        "INSTALL.md",
-        "INSTALL_CN.md",
-        "PORTING.md",
-        "PORTING_CN.md",
+        "docs/INSTALL.md",
+        "docs/INSTALL_CN.md",
+        "docs/PORTING.md",
+        "docs/PORTING_CN.md",
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
         "build-all.sh",

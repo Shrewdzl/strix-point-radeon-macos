@@ -1,49 +1,48 @@
-Phoenix (Radeon 780M, gfx1103) patches on top of Cobalt64's RADV Darwin port.
+Mesa RADV patches for Radeon 880M/890M (Strix Point) and 780M (Phoenix) on macOS
+================================================================================
 
-Base: Mesa f5cb8ee032adabef599ae892ec4e42d796b84da9 + Cobalt64's mesa-patches/0001..0009 (the RADV Darwin port,
-MIT: https://github.com/Almosst-DEV/Cobalt64, directory mesa-patches).
-Apply these after them (git am, 0001..0012).  0001..0003 are what tools/mesa_phoenix_canned.py,
-tools/mesa_phoenix_identity.py and tools/mesa_phoenix_service.py produce (0003: open the PhxBringup service).
-0004 answers AMDGPU_INFO_TIMESTAMP from SMUIO GOLDEN_TSC (needs PhxBringup build 31): Metal GPUStartTime/GPUEndTime.
-0005 opens PhxBringup through NMXAccel when sandboxed (needs the PhxAccel proxy): Metal in WebKit's GPU process.
-0006 unrolls nested loops without a full optimization round per level: a new CoreAnimation compositor shader
-     variant compiles in ~1 s instead of ~2 s (same code), so WindowServer stalls less on first use.
+Base
+  Mesa commit f5cb8ee032adabef599ae892ec4e42d796b84da9
+  + Cobalt64's RADV Darwin port, mesa-patches/0001..0009
+    (MIT, https://github.com/Almosst-DEV/Cobalt64, directory mesa-patches)
+  + the patches in this directory, applied in order with git am (0001..0012)
 
-Build on the Mac (Tahoe 26.6.2, CLT 16.2, Python 3.14 venv with meson/ninja/mako/pyyaml/packaging,
-glslangValidator built from source into ~/gpu/prefix):
+Patches
+  0001  Selectable built-in ("canned") device description, Phoenix by default.
+  0002  Report the Radeon 780M device identity for the Phoenix description.
+  0003  Open the PhxBringup kernel service by default.
+  0004  Answer AMDGPU_INFO_TIMESTAMP from the SMUIO GOLDEN_TSC counter
+        (enables Metal GPUStartTime/GPUEndTime).
+  0005  Reach PhxBringup through the accelerator when sandboxed
+        (enables Metal in WebKit's GPU process).
+  0006  Unroll nested loops without a full optimization pass per level
+        (a new compositor shader variant compiles in about 1 s instead of 2 s).
+  0007  Strix Point (GC 11.5.0, gfx1150) device description; the build-time
+        default device is strix1.
+  0008  Name the strix1 device "AMD Radeon 880M/890M Graphics".
+  0009  VCN 4.0.5 unified queue, firmware version and video capabilities, so
+        RADV exposes Vulkan Video once the video ring is handed to the kext.
+  0010  Advertise exactly one GFX and one compute ring, matching the kext.
+        Without it RADV offered four compute queues and FFmpeg frame downloads
+        on the extra queues failed with EINVAL.
+  0011  Remove a freed buffer object from the backend's table before the kext
+        frees its handle, so a concurrent allocation cannot receive the same
+        handle ("returned BO handle twice").
+  0012  Skip the getegid() != getgid() check on Apple platforms in
+        util/disk_cache.c, so the WebKit GPU sandbox (which denies getegid)
+        keeps the on-disk shader cache.
+
+Build on macOS
+  Requirements: Xcode Command Line Tools, Python 3 with meson, ninja, mako,
+  pyyaml and packaging, and glslangValidator on PATH.
+
   meson setup build --buildtype=release -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms= \
     -Dllvm=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
     -Dgles2=disabled -Dxmlconfig=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled \
     -Dbuild-tests=false -Dvulkan-layers= -Dtools= -Dvideo-codecs=all
   ninja -C build
-  (or explicitly: -Dvideo-codecs=h264dec,h265dec,av1dec,vp9dec,h264enc,h265enc,av1enc)
-  Note: the prebuilt libvulkan_radeon.dylib shipped in the release package is compiled with
-  -Dvideo-codecs=all so VCN 4.0.5 hardware decode (H.264/HEVC/VP9/AV1) and hardware encode
-  (H.264/HEVC/AV1) are both enabled out of the box.
-  In addition, the prebuilt libvulkan_radeon.dylib includes the r156 Darwin winsys submission
-  optimization that skips assembling AMDGPU_CHUNK_ID_BO_HANDLES in radv_amdgpu_winsys_cs_submit
-  (unused by ac_drm_cs_submit_raw2 / PhxBringup), eliminating the linear BO deduplication hot
-  loop in WindowServer (-86.7% self samples, -59.7% inclusive samples in cs_submit).
 
-Check (no GPU, in-process mock kext):
-  VK_ICD_FILENAMES=build/src/amd/vulkan/radeon_devenv_icd.x86_64.json RADV_DARWIN_MOCK=1 tools/vkprobe/vkprobe
-  -> "AMD Radeon 780M Graphics (RADV PHOENIX) 1002:1900", device created, compute pipeline compiled (ACO gfx1103).
-0007 is GC 11.5.0 and the build-time default canned device (strix1 for Strix Point); 0008 names strix1
-     "AMD Radeon 880M/890M Graphics" (the RADV the 880M ran from 2026-10-25 had it, unrecorded until now).
-0009 is VCN 4.0.5 behind PhxBringup 43+: the unified queue (HW_IP_INFO VCN_ENC), the firmware version and the
-     video caps, so RADV offers Vulkan Video decode once `mesboot vcn adopt` has handed the ring to the kext.
-0010 advertises one GFX and one compute ring, the kext's only ones: with the Linux masks RADV offered four compute
-     queues and FFmpeg's frame downloads on queues 1..3 were rejected (EINVAL), losing the device (round 53).
-0011 takes a freed BO out of the backend's table before the kext frees its handle: another thread's allocation
-     could get the handle back in between and fail ("returned BO handle twice"), leaking the kext BO (round 56).
-0012 skips the getegid() != getgid() privilege check on Apple platforms in util/disk_cache.c so macOS WebKit GPU
-     sandbox profiles (which deny SYS_getegid and return -1) do not disable the on-disk RADV shader cache.
-
-Build on Linux for macOS x86_64 (the toolchain of tools/cross, plus llvm-ar, meson >= 1.4, glslangValidator and Python
-with mako/pyyaml/packaging):
-  git clone https://gitlab.freedesktop.org/mesa/mesa.git && cd mesa && git checkout f5cb8ee032ad
-  git am <Cobalt64>/mesa-patches/0*.patch <StrixArc>/mesa-patches-phoenix/0*.patch
-  MESA_PY=<venv>/bin tools/cross/build-radv.sh <env.sh> <mesa tree>
-It sets ACD_DEFAULT_CANNED="strix1"; set MESA_VIDEO_CODECS=all (or h264dec,h265dec,av1dec,vp9dec,h264enc,h265enc,av1enc)
-to enable both Vulkan Video hardware decoders and H.264/HEVC/AV1 hardware encoders.
-Checked 2026-10-27 against the deployed 2026-10-25 dylib: the same 20 exports and libraries, the same messages.
+  -Dvideo-codecs=all (or explicitly h264dec,h265dec,av1dec,vp9dec,h264enc,h265enc,av1enc)
+  enables both VCN 4.0.5 hardware decode (H.264/HEVC/VP9/AV1) and hardware
+  encode (H.264/HEVC/AV1). The prebuilt libvulkan_radeon.dylib in the release
+  package is built this way.
