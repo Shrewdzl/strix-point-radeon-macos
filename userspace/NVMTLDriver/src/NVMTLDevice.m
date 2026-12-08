@@ -28,6 +28,7 @@
 #include <time.h>
 #include "nvmtl_avail.h"
 #include "nvmtl_sample_positions.h"
+#include "nvmtl_wave_size.h"
 #include "nvmtl_log_failure.h"
 #include "nvmtl_failed_air.h"
 #include "nvmtl_env_knobs.h"
@@ -1304,7 +1305,16 @@ static void nvmtl_trace_poll_ensure_started(void);
 }
 static BOOL nvmtl_allow_nn(void) {
     static int allow = -1;
-    if (allow < 0) { const char *e = getenv("NVMTL_ALLOW_NN"); allow = e && e[0] == '1'; }
+    if (allow < 0) {
+        int refusedNoWave32 = 0;
+        allow = nvmtl_nn_allow_process(getenv("NVMTL_ALLOW_NN"), getenv("NVMTL_NN_PROBE"),
+                                       getenv("NVMTL_COMPUTE_WAVE_SIZE"), getprogname(),
+                                       nvmtl_vk_vendor() == 0x1002, &refusedNoWave32);
+        if (refusedNoWave32)
+            nvlog("library: %s refused - NVMTL_ALLOW_NN/NVMTL_NN_PROBE ignored on AMD without NVMTL_COMPUTE_WAVE_SIZE=32 (Wave64 hangs RDNA3)", getprogname());
+        else if (allow)
+            nvlog("library: neural-network libraries allowed in %s (wave32 interlock active)", getprogname());
+    }
     return allow != 0;
 }
 static BOOL nvmtl_nn_queue_caller(void) {
@@ -2142,21 +2152,6 @@ static int nvmtl_ic_put(nvk_buffer *b)
 // any process, NVMTL_WSSHADOW_NAME picks the surface name ("*" for any), NVMTL_WSSHADOW_MIN_PX the smallest size (tests).
 static int nvmtl_surfout_import_on(void);
 static _Atomic unsigned long long g_ws_shadow_made, g_ws_shadow_refused;
-static const char *nvmtl_strixarc_home(void) {
-    const char *env_home = getenv("STRIXARC_HOME");
-    if (env_home && env_home[0] == '/') {
-        return env_home;
-    }
-    return "/Users/Shared/gpu";
-}
-static int nvmtl_strixarc_flag_exists(const char *flag_name) {
-    char flag_path[1024];
-    int path_len = snprintf(flag_path, sizeof(flag_path), "%s/%s", nvmtl_strixarc_home(), flag_name);
-    if (path_len <= 0 || (size_t)path_len >= sizeof(flag_path)) {
-        return 0;
-    }
-    return access(flag_path, F_OK) == 0;
-}
 static int nvmtl_ws_shadow_on(void) {
     static int shadowEnabled;
     static dispatch_once_t shadowOnce;
@@ -2164,7 +2159,7 @@ static int nvmtl_ws_shadow_on(void) {
         const char *envVal = getenv("NVMTL_WSSHADOW");
         const char *procName = getprogname();
         int enabled = (envVal && envVal[0] == '1') ? 1 : (envVal && envVal[0] == '0') ? 0 : (procName && !strcmp(procName, "WindowServer"));
-        const int fileOff = nvmtl_strixarc_flag_exists("nvmtl-no-wsshadow");
+        const int fileOff = access("/Users/Shared/gpu/nvmtl-no-wsshadow", F_OK) == 0;
         if (enabled && fileOff) enabled = 0;
         if (enabled && !nvmtl_surfout_import_on()) enabled = 0;
         shadowEnabled = enabled;
@@ -3018,6 +3013,20 @@ static void nvmtl_surface_keep(id dev, id<NSCopying> key, NVMTLTexture *texture)
                 surfaceCache = [NSMapTable strongToWeakObjectsMapTable];
                 objc_setAssociatedObject(self, &nvmtl_surface_cache_key, surfaceCache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
+        }
+        if (surfaceCache.count > 256u) {
+            NSMutableArray *deadKeys = [NSMutableArray new];
+            for (id cacheKey in surfaceCache) {
+                if (![surfaceCache objectForKey:cacheKey]) [deadKeys addObject:cacheKey];
+            }
+            for (id cacheKey in deadKeys) [surfaceCache removeObjectForKey:cacheKey];
+        }
+        if (wsShadows && wsShadows.count > 256u) {
+            NSMutableArray *deadShadowKeys = [NSMutableArray new];
+            for (id shadowKey in wsShadows) {
+                if (![wsShadows objectForKey:shadowKey]) [deadShadowKeys addObject:shadowKey];
+            }
+            for (id shadowKey in deadShadowKeys) [wsShadows removeObjectForKey:shadowKey];
         }
         NVMTLTexture *foundBacking = key ? [surfaceCache objectForKey:key] : nil;
         if (foundBacking && !foundBacking->_vramOn) {

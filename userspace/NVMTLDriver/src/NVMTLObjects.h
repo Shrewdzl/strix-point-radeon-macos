@@ -490,13 +490,18 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
     os_unfair_lock _lk;
     void **_slots;
     void *_inlineSlots[128];
+    uint8_t *_flags;
+    uint8_t _inlineFlags[128];
     uint32_t _cap;
     uint32_t _count;
     BOOL _hasCopyCandidate;
 }
 - (NVMTLResSet *)nvmtlTakeAll;
+- (void)addReadOnlyObject:(id)obj;
+- (BOOL)nvmtlIsBufferWritten:(id)obj;
 @end
 void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretained id obj);
+void nvmtl_resset_add_ro(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretained id obj);
 @interface NVMTLFunction () { @public NSString *_label; } @end
 // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
 @interface NVMTLFunction () { @public id _sassKernel; } @end
@@ -548,7 +553,7 @@ BOOL nvmtl_air_grid_only(NVMTLFunction *fn);
 @interface NVMTLHeap () { @public MTLHazardTrackingMode _hazard; } @end
 // hazard model (nvmtl_hazard.h): which buffer slots and textures each stage of a pipeline writes, from its reflection
 @interface NVMTLRenderPipelineState () { @public int _hzReady; uint32_t _hzBuf[2]; uint64_t _hzTex[2][2]; } @end
-@interface NVMTLComputePipelineState () { @public int _hzReady; uint32_t _hzBuf; uint64_t _hzTex[2]; } @end
+@interface NVMTLComputePipelineState () { @public int _hzReady; uint32_t _hzBuf; uint64_t _hzTex[2]; int _syncReady; uint32_t _syncBuf; } @end
 @interface NVMTLIndirectCommandBuffer () { @public MTLResourceOptions _opts; } @end
 @interface NVMTLBuffer () { @public uint32_t _purge; } @end
 @interface NVMTLTexture () { @public uint32_t _purge; } @end

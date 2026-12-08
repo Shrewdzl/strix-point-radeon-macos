@@ -38,10 +38,10 @@ A short overview of the components and how they start. For build instructions se
 | `mesboot` | Starts the GPU microcontrollers (MES, RLC) and the VCN video engine, then hands the rings to the kext |
 | `phxwake_fast` / `phxwaked` | Fast single-process GPU and VCN bring-up at boot and after S4 wake |
 | `phxctl`, `fwplan`, `regdump96` | Command-line helpers: talk to the kext, plan firmware loading, read-only register dumps |
-| `NVMTLDriver` | Metal userspace plugin that translates Metal to Vulkan. PolyForm Noncommercial |
-| `mesa-patches/` | Patches that make Mesa RADV run on macOS against `PhxBringup` |
+| `NVMTLDriver` | Metal userspace plugin translating Metal to Vulkan (with NullMoth v3.2 translator, dual-worker shader precompilation, accurate CU reporting and 321-slot descriptor arrays). PolyForm Noncommercial |
+| `mesa-patches/` | Patches (`0001..0013`) that make Mesa RADV run on macOS against `PhxBringup`, including Darwin `BO_HANDLES` skip optimization |
 | `vkshim` | Small Vulkan loader (`libvulkan.dylib`) used by FFmpeg |
-| `libvcnvt`, `StrixVCNDecoder`, `StrixVCNEncoder` | VideoToolbox hardware decode and encode on VCN 4.0.5 via FFmpeg Vulkan Video |
+| `libvcnvt`, `StrixVCNDecoder`, `StrixVCNEncoder` | VideoToolbox hardware decode (with B-frame decode-order output and full/video-range LUT conversion) and encode on VCN 4.0.5 via FFmpeg Vulkan Video |
 | `ffmpeg-build/` | Build recipe for the FFmpeg 8 shared libraries |
 | `phxhdmi` | HDMI link training, EDID reading and hot-plug daemon (optional) |
 | `vcn_settle`, `icon_warmup` | Small helpers that warm up the video decoder and desktop icon rendering after boot |
@@ -50,7 +50,7 @@ A short overview of the components and how they start. For build instructions se
 
 | Item | Role |
 |---|---|
-| `phxboot.sh` (`local.phxboot`) | Boot-time bring-up; also rolls back optional stages automatically if the previous boot did not complete |
+| `phxboot.sh` (`local.phxboot`) | Boot-time bring-up, automatic `PhxGPU` backup/recovery after macOS OTA updates, and automatic rollback if a previous boot did not complete |
 | `phxwake.sh` (`local.phxwake`) | Rebuilds the GPU after S4 wake and re-applies CPU performance settings |
 | `phxgcg.sh` (`local.phxgcg`) | Enables GPU clock gating after boot and wake |
 | `bringup5.sh`, `full.sh` | Slower step-by-step bring-up path, used as fallback |

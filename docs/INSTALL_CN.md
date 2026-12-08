@@ -21,18 +21,27 @@
 
 ## 2. 安装 Release 包
 
-从 [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases) 下载压缩包与 `.sha256` 文件，然后执行：
+从 [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases) 下载 `strix-point-radeon-macos-v1.1-preview.tar.gz` 与 `.sha256` 文件，解压后两步即可安装：
 
 ```bash
-shasum -a 256 -c strix-point-radeon-macos-v1.0-preview.tar.gz.sha256
-tar -xzf strix-point-radeon-macos-v1.0-preview.tar.gz
-cd strix-point-radeon-macos-release-pkg
+tar -xzf strix-point-radeon-macos-v1.1-preview.tar.gz
+cd strix-point-radeon-macos-v1.1-preview && sudo ./install.sh
+```
+
+新手也可以直接双击解压目录里的 `Install-GPU-Driver.command` 启动终端向导安装。
+
+可选的校验与预演命令：
+
+```bash
+shasum -a 256 -c strix-point-radeon-macos-v1.1-preview.tar.gz.sha256
+cd strix-point-radeon-macos-v1.1-preview
 shasum -a 256 -c SHA256SUMS.txt
 
-./install.sh status                                  # 只读检查
-sudo ./install.sh install --pkg-root . --dry-run     # 预览，不做任何修改
-sudo ./install.sh install --pkg-root .               # 正式安装
+./install.sh status          # 一行查看驱动/Metal/VCN 状态与详细诊断
+sudo ./install.sh --dry-run  # 预演安装步骤，不修改磁盘
 ```
+
+无参数运行 `sudo ./install.sh` 等价于 `sudo ./install.sh install --pkg-root .`（旧的 `install --pkg-root ...` 写法仍完全兼容）。
 
 安装完成后重启。
 
@@ -41,9 +50,10 @@ sudo ./install.sh install --pkg-root .               # 正式安装
 1. 检查 macOS 版本、CPU 架构、GPU PCI ID、SIP、`PhxBringup.kext` 与 `phxdebug=1`。
 2. 把将被替换的文件备份到 `/Users/Shared/gpu_backup/first_archive/`（只创建一次，之后不会覆盖）。
 3. 从 `linux-firmware`（tag `20260916`）下载 10 个 AMD GPU 固件并校验 SHA-256。
-4. 安装 Metal/Vulkan 用户态驱动、VideoToolbox 解码与编码插件，以及 `/Users/Shared/gpu/` 下的运行时工具。
-5. 将 `PhxAccel.kext` 与 `StrixAMDFB.kext` 安装到 `/Library/Extensions/` 并重建辅助内核集合。
-6. 安装开机、唤醒与时钟门控 LaunchDaemon。
+4. 安装 Metal/Vulkan 用户态驱动（`NVMTLDriver` + 翻译器 v3.2 + Mesa RADV）、VideoToolbox 解码与编码插件，以及 `/Users/Shared/gpu/` 下的运行时工具。
+5. 生成经校验的 `/Users/Shared/gpu/phxgpu_backup/PhxGPU.tgz` 备份，供 `phxboot.sh` 在 macOS OTA 更新后自动恢复 `PhxGPU`。
+6. 将 `PhxAccel.kext` 与 `StrixAMDFB.kext` 安装到 `/Library/Extensions/` 并重建辅助内核集合。
+7. 安装开机、唤醒与时钟门控 LaunchDaemon。
 
 ### 可选参数
 
@@ -64,8 +74,9 @@ sudo ./install.sh install --pkg-root .               # 正式安装
 ## 卸载
 
 ```bash
+sudo ./install.sh rollback             # 移入废纸篓并从 first_archive 一键回滚
 sudo ./install.sh uninstall --dry-run
 sudo ./install.sh uninstall
 ```
 
-加上 `--restore-archive` 可从 `/Users/Shared/gpu_backup/first_archive/` 恢复原始文件。被移除的文件会移入废纸篓而不是直接删除。如不再需要，最后从 OpenCore 中移除 `PhxBringup.kext` 与 `phxdebug=1`。
+`rollback` 等价于 `uninstall --restore-archive`，会从 `/Users/Shared/gpu_backup/first_archive/` 恢复原始文件。被移除的文件会移入废纸篓而不是直接删除。如不再需要，最后从 OpenCore 中移除 `PhxBringup.kext` 与 `phxdebug=1`。

@@ -5,7 +5,7 @@ Base
   Mesa commit f5cb8ee032adabef599ae892ec4e42d796b84da9
   + Cobalt64's RADV Darwin port, mesa-patches/0001..0009
     (MIT, https://github.com/Almosst-DEV/Cobalt64, directory mesa-patches)
-  + the patches in this directory, applied in order with git am (0001..0012)
+  + the patches in this directory, applied in order with git am (0001..0013)
 
 Patches
   0001  Selectable built-in ("canned") device description, Phoenix by default.
@@ -31,6 +31,9 @@ Patches
   0012  Skip the getegid() != getgid() check on Apple platforms in
         util/disk_cache.c, so the WebKit GPU sandbox (which denies getegid)
         keeps the on-disk shader cache.
+  0013  Skip per-submit BO handle list assembly (AMDGPU_CHUNK_ID_BO_HANDLES)
+        in radv_amdgpu_cs.c on Apple platforms, reducing Vulkan submission
+        CPU overhead because PhxBringup keeps UMA BOs resident.
 
 Build on macOS
   Requirements: Xcode Command Line Tools, Python 3 with meson, ninja, mako,

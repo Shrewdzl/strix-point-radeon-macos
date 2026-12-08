@@ -11,17 +11,6 @@ import sys
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-GPU_HOME = pathlib.Path("/Users/Shared/gpu")
-BACKUP_ROOT = pathlib.Path("/Users/Shared/gpu_backup")
-FIRST_ARCHIVE = BACKUP_ROOT / "first_archive"
-PHXGPU_DST = pathlib.Path("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU")
-GPUBUNDLES_DIR = pathlib.Path("/Library/GPUBundles")
-VIDEO_PLUGINS_DIR = pathlib.Path("/Library/Video/Plug-Ins")
-EXTENSIONS_DIR = pathlib.Path("/Library/Extensions")
-LIBEXEC_DIR = pathlib.Path("/usr/local/libexec")
-LAUNCH_DAEMONS_DIR = pathlib.Path("/Library/LaunchDaemons")
-LAUNCH_AGENTS_DIR = pathlib.Path("/Library/LaunchAgents")
-
 CORE_DAEMON_PLISTS = (
     "local.phxboot.plist",
     "local.phxwake.plist",
@@ -30,6 +19,12 @@ CORE_DAEMON_PLISTS = (
 HDMI_DAEMON_PLIST = "org.strixarc.phxhdmid.plist"
 ICON_AGENT_PLIST = "local.iconwarmup.plist"
 SUPPORTED_GPU_IDS = ("150e", "1900")
+PHXGPU_REQUIRED_RELPATHS = (
+    "PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+    "PhxGPU/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib",
+    "PhxGPU/nvmtl/libvulkan_radeon.dylib",
+    "PhxGPU/nvmtl/radeon_icd.json",
+)
 
 KMUTIL_AUX_CMD = (
     "/usr/bin/kmutil",
@@ -45,6 +40,42 @@ KMUTIL_AUX_CMD = (
     "--allow-missing-kdk",
     "-z",
 )
+
+
+def build_paths(root_dir_arg):
+    effective_root = root_dir_arg or os.environ.get("STRIX_INSTALL_ROOT", "")
+    if effective_root:
+        root_base = pathlib.Path(effective_root).resolve()
+        return {
+            "root_base": root_base,
+            "is_fake_root": True,
+            "gpu_home": root_base / "Users" / "Shared" / "gpu",
+            "backup_root": root_base / "Users" / "Shared" / "gpu_backup",
+            "first_archive": root_base / "Users" / "Shared" / "gpu_backup" / "first_archive",
+            "phxgpu_dst": root_base / "System" / "Library" / "CoreServices" / "CoreTypes.bundle" / "Contents" / "Library" / "PhxGPU",
+            "gpubundles_dir": root_base / "Library" / "GPUBundles",
+            "video_plugins_dir": root_base / "Library" / "Video" / "Plug-Ins",
+            "extensions_dir": root_base / "Library" / "Extensions",
+            "libexec_dir": root_base / "usr" / "local" / "libexec",
+            "launch_daemons_dir": root_base / "Library" / "LaunchDaemons",
+            "launch_agents_dir": root_base / "Library" / "LaunchAgents",
+            "trash_base": root_base / ".Trash",
+        }
+    return {
+        "root_base": pathlib.Path("/"),
+        "is_fake_root": False,
+        "gpu_home": pathlib.Path("/Users/Shared/gpu"),
+        "backup_root": pathlib.Path("/Users/Shared/gpu_backup"),
+        "first_archive": pathlib.Path("/Users/Shared/gpu_backup/first_archive"),
+        "phxgpu_dst": pathlib.Path("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU"),
+        "gpubundles_dir": pathlib.Path("/Library/GPUBundles"),
+        "video_plugins_dir": pathlib.Path("/Library/Video/Plug-Ins"),
+        "extensions_dir": pathlib.Path("/Library/Extensions"),
+        "libexec_dir": pathlib.Path("/usr/local/libexec"),
+        "launch_daemons_dir": pathlib.Path("/Library/LaunchDaemons"),
+        "launch_agents_dir": pathlib.Path("/Library/LaunchAgents"),
+        "trash_base": pathlib.Path(os.path.expanduser("~/.Trash")),
+    }
 
 
 def run_cmd(cmd_args, dry_run=False, capture=True):
@@ -136,9 +167,16 @@ def detect_host_environment():
     }
 
 
-def make_trash_bucket(prefix_name, dry_run=False):
+def run_sys_cmd(cmd_args, paths, dry_run=False, capture=True):
+    if paths["is_fake_root"]:
+        print(f"[fake-root] skip system cmd: {' '.join(str(item) for item in cmd_args)}")
+        return 0, "", ""
+    return run_cmd(cmd_args, dry_run=dry_run, capture=capture)
+
+
+def make_trash_bucket(prefix_name, paths, dry_run=False):
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    trash_base = pathlib.Path(os.path.expanduser("~/.Trash"))
+    trash_base = paths["trash_base"]
     bucket_dir = trash_base / f"{prefix_name}_{stamp}_{os.getpid()}"
     if dry_run:
         print(f"[dry-run] mkdir {bucket_dir}")
@@ -153,6 +191,8 @@ def move_to_trash(target_path, bucket_dir, dry_run=False):
         return False
     safe_name = target.as_posix().lstrip("/").replace("/", "__")
     dst_path = bucket_dir / safe_name
+    if dst_path.exists() or dst_path.is_symlink():
+        dst_path = bucket_dir / f"{safe_name}_{os.getpid()}"
     if dry_run:
         print(f"[dry-run] mv {target} -> {dst_path}")
         return True
@@ -194,7 +234,7 @@ def set_symlink(link_path, target_path, bucket_dir, dry_run=False):
 def resolve_pkg_root(pkg_root_arg):
     if pkg_root_arg:
         return pathlib.Path(pkg_root_arg).resolve()
-    for candidate in (REPO_ROOT / "dist", REPO_ROOT):
+    for candidate in (REPO_ROOT, REPO_ROOT / "dist"):
         if (candidate / "kexts").is_dir() or (candidate / "PhxGPU").is_dir():
             return candidate
     return REPO_ROOT
@@ -208,32 +248,33 @@ def find_first_existing(candidates):
     return None
 
 
-def backup_first_archive(dry_run=False):
-    if FIRST_ARCHIVE.exists():
-        print(f"[backup] immutable first_archive already exists at {FIRST_ARCHIVE}; skipping overwrite")
+def backup_first_archive(paths, dry_run=False):
+    first_archive = paths["first_archive"]
+    if first_archive.exists():
+        print(f"[backup] immutable first_archive already exists at {first_archive}; skipping overwrite")
         return
     backup_targets = (
-        EXTENSIONS_DIR / "PhxAccel.kext",
-        EXTENSIONS_DIR / "StrixAMDFB.kext",
-        GPUBUNDLES_DIR,
-        GPU_HOME,
-        VIDEO_PLUGINS_DIR / "StrixVCNDecoder.bundle",
-        VIDEO_PLUGINS_DIR / "StrixVCNEncoder.bundle",
-        LAUNCH_DAEMONS_DIR / "local.phxboot.plist",
-        LAUNCH_DAEMONS_DIR / "local.phxwake.plist",
-        LAUNCH_DAEMONS_DIR / "local.phxgcg.plist",
-        LAUNCH_DAEMONS_DIR / HDMI_DAEMON_PLIST,
-        LAUNCH_AGENTS_DIR / ICON_AGENT_PLIST,
+        paths["extensions_dir"] / "PhxAccel.kext",
+        paths["extensions_dir"] / "StrixAMDFB.kext",
+        paths["gpubundles_dir"],
+        paths["gpu_home"],
+        paths["video_plugins_dir"] / "StrixVCNDecoder.bundle",
+        paths["video_plugins_dir"] / "StrixVCNEncoder.bundle",
+        paths["launch_daemons_dir"] / "local.phxboot.plist",
+        paths["launch_daemons_dir"] / "local.phxwake.plist",
+        paths["launch_daemons_dir"] / "local.phxgcg.plist",
+        paths["launch_daemons_dir"] / HDMI_DAEMON_PLIST,
+        paths["launch_agents_dir"] / ICON_AGENT_PLIST,
     )
     if dry_run:
-        print(f"[dry-run] create immutable backup at {FIRST_ARCHIVE}")
+        print(f"[dry-run] create immutable backup at {first_archive}")
     else:
-        FIRST_ARCHIVE.mkdir(parents=True, exist_ok=True)
+        first_archive.mkdir(parents=True, exist_ok=True)
     for item_path in backup_targets:
         if not item_path.exists() and not item_path.is_symlink():
             continue
-        rel_part = item_path.as_posix().lstrip("/")
-        archive_dst = FIRST_ARCHIVE / rel_part
+        rel_part = item_path.relative_to(paths["root_base"]).as_posix()
+        archive_dst = first_archive / rel_part
         if dry_run:
             print(f"[dry-run] archive {item_path} -> {archive_dst}")
             continue
@@ -244,7 +285,56 @@ def backup_first_archive(dry_run=False):
             shutil.copytree(str(item_path), str(archive_dst), symlinks=True)
         else:
             shutil.copy2(str(item_path), str(archive_dst))
-    print(f"[backup] first_archive prepared at {FIRST_ARCHIVE}")
+    print(f"[backup] first_archive prepared at {first_archive}")
+
+
+def create_ota_phxgpu_backup(paths, dry_run=False):
+    phxgpu_dst = paths["phxgpu_dst"]
+    backup_dir = paths["gpu_home"] / "phxgpu_backup"
+    backup_tgz = backup_dir / "PhxGPU.tgz"
+    required_on_disk = (
+        phxgpu_dst / "NVMTLDriver.bundle" / "Contents" / "MacOS" / "NVMTLDriver",
+        phxgpu_dst / "NVMTLDriver.bundle" / "Contents" / "MacOS" / "libnvmtl_translate.dylib",
+        phxgpu_dst / "nvmtl" / "libvulkan_radeon.dylib",
+        phxgpu_dst / "nvmtl" / "radeon_icd.json",
+    )
+    if dry_run:
+        print(f"[dry-run] create OTA recovery archive {backup_tgz}")
+        return True
+    if not all(item.is_file() and item.stat().st_size > 0 for item in required_on_disk):
+        print("WARN: skipping PhxGPU OTA backup because required runtime files are incomplete")
+        return False
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    tmp_tgz = backup_dir / f"PhxGPU.tgz.new.{os.getpid()}"
+    rc_tar, _out_tar, err_tar = run_cmd(
+        [
+            "/usr/bin/tar",
+            "-C",
+            str(phxgpu_dst.parent),
+            "--exclude",
+            "aircache",
+            "--exclude",
+            "spvcache",
+            "-czf",
+            str(tmp_tgz),
+            phxgpu_dst.name,
+        ],
+        dry_run=False,
+    )
+    if rc_tar != 0:
+        print(f"WARN: failed to create PhxGPU OTA backup: {err_tar.strip()}")
+        return False
+    rc_list, list_out, _list_err = run_cmd(["/usr/bin/tar", "-tzf", str(tmp_tgz)], dry_run=False)
+    if rc_list != 0:
+        print("WARN: failed to verify PhxGPU OTA backup listing")
+        return False
+    listed_set = {line.lstrip("./") for line in list_out.splitlines()}
+    if not all(req_entry in listed_set for req_entry in PHXGPU_REQUIRED_RELPATHS):
+        print("WARN: PhxGPU OTA backup missing required runtime entries")
+        return False
+    shutil.move(str(tmp_tgz), str(backup_tgz))
+    print(f"[backup] PhxGPU OTA recovery archive ready at {backup_tgz}")
+    return True
 
 
 def print_opencore_checklist(include_tongfang_note):
@@ -261,11 +351,49 @@ def print_opencore_checklist(include_tongfang_note):
         print("  6. TongFang EC note: only add -phxtongfangec on verified TongFang/Insyde boards that need EC backlight/fan queries; leave unset on all other laptops and Mini PCs")
 
 
-def cmd_status(_parsed_args):
+def cmd_status(parsed_args):
+    paths = build_paths(parsed_args.root)
     env_info = detect_host_environment()
-    fw_dir = GPU_HOME / "fw"
+    fw_dir = paths["gpu_home"] / "fw"
     fw_bins = sorted(fw_dir.glob("*.bin")) if fw_dir.is_dir() else []
+    kext_ok = (paths["extensions_dir"] / "PhxAccel.kext").is_dir() and (paths["extensions_dir"] / "StrixAMDFB.kext").is_dir()
+    nvmtl_bin_ok = (paths["phxgpu_dst"] / "NVMTLDriver.bundle" / "Contents" / "MacOS" / "NVMTLDriver").is_file()
+    xlate_ok = (paths["phxgpu_dst"] / "NVMTLDriver.bundle" / "Contents" / "MacOS" / "libnvmtl_translate.dylib").is_file()
+    radv_ok = (paths["phxgpu_dst"] / "nvmtl" / "libvulkan_radeon.dylib").is_file()
+    metal_files_ok = (paths["gpubundles_dir"] / "NVMTLDriver.bundle").exists() and nvmtl_bin_ok and xlate_ok and radv_ok
+    vcn_dec_ok = (paths["video_plugins_dir"] / "StrixVCNDecoder.bundle").exists()
+    vcn_enc_ok = (paths["video_plugins_dir"] / "StrixVCNEncoder.bundle").exists() and (paths["phxgpu_dst"] / "nvmtl" / "radv_vcn_encode.enabled").exists()
+    ota_backup_path = paths["gpu_home"] / "phxgpu_backup" / "PhxGPU.tgz"
+    ota_backup_ok = ota_backup_path.is_file() and ota_backup_path.stat().st_size > 0
+
+    if paths["is_fake_root"]:
+        drv_tag = "OK(staged)" if kext_ok else "MISSING"
+        metal_tag = "OK(staged)" if metal_files_ok else "MISSING"
+    else:
+        if env_info["phxbringup_loaded"] and env_info["phxamdfb_loaded"] and kext_ok:
+            drv_tag = "OK"
+        elif kext_ok:
+            drv_tag = "INSTALLED(reboot-needed)"
+        else:
+            drv_tag = "MISSING"
+        if env_info["nmxaccel_loaded"] and metal_files_ok:
+            metal_tag = "OK"
+        elif metal_files_ok:
+            metal_tag = "INSTALLED(reboot-needed)"
+        else:
+            metal_tag = "MISSING"
+    if vcn_dec_ok and vcn_enc_ok:
+        vcn_tag = "OK(dec+enc)"
+    elif vcn_dec_ok:
+        vcn_tag = "PARTIAL(dec-only)"
+    else:
+        vcn_tag = "MISSING"
+    ota_tag = "OK" if ota_backup_ok else "PENDING"
+
     print("== Strix Point Radeon macOS GPU Stack Status ==")
+    if paths["is_fake_root"]:
+        print(f"Target root        : {paths['root_base']}")
+    print(f"Summary            : Driver={drv_tag} | Metal={metal_tag} | VCN={vcn_tag} | OTA-Backup={ota_tag}")
     print(f"macOS version      : {env_info['macos_version']} ({env_info['arch']})")
     print(f"Detected AMD GPU   : {', '.join(env_info['detected_gpus']) if env_info['detected_gpus'] else 'none matched (1002:150E / 1002:1900)'}")
     print(f"SIP status         : {env_info['sip_status']}")
@@ -275,29 +403,33 @@ def cmd_status(_parsed_args):
     print(f"PhxAMDFB active    : {'yes' if env_info['phxamdfb_loaded'] else 'no'}")
     print(f"NMXAccel active    : {'yes' if env_info['nmxaccel_loaded'] else 'no'}")
     print(f"NVRAM phxfb-boot   : {env_info['nvram_phxfb']}")
-    print(f"PhxAccel.kext      : {'installed' if (EXTENSIONS_DIR / 'PhxAccel.kext').is_dir() else 'missing'}")
-    print(f"StrixAMDFB.kext    : {'installed' if (EXTENSIONS_DIR / 'StrixAMDFB.kext').is_dir() else 'missing'}")
-    print(f"NVMTLDriver.bundle : {'present' if (GPUBUNDLES_DIR / 'NVMTLDriver.bundle').exists() else 'missing'}")
-    print(f"StrixVCNDecoder    : {'present' if (VIDEO_PLUGINS_DIR / 'StrixVCNDecoder.bundle').exists() else 'missing'}")
-    print(f"StrixVCNEncoder    : {'present' if (VIDEO_PLUGINS_DIR / 'StrixVCNEncoder.bundle').exists() else 'missing'}")
-    print(f"RADV VCN encode    : {'enabled' if (PHXGPU_DST / 'nvmtl' / 'radv_vcn_encode.enabled').exists() else 'missing'}")
+    print(f"PhxAccel.kext      : {'installed' if (paths['extensions_dir'] / 'PhxAccel.kext').is_dir() else 'missing'}")
+    print(f"StrixAMDFB.kext    : {'installed' if (paths['extensions_dir'] / 'StrixAMDFB.kext').is_dir() else 'missing'}")
+    print(f"NVMTLDriver.bundle : {'present' if (paths['gpubundles_dir'] / 'NVMTLDriver.bundle').exists() else 'missing'}")
+    print(f"libnvmtl_translate : {'present' if xlate_ok else 'missing'}")
+    print(f"libvulkan_radeon   : {'present' if radv_ok else 'missing'}")
+    print(f"StrixVCNDecoder    : {'present' if vcn_dec_ok else 'missing'}")
+    print(f"StrixVCNEncoder    : {'present' if (paths['video_plugins_dir'] / 'StrixVCNEncoder.bundle').exists() else 'missing'}")
+    print(f"RADV VCN encode    : {'enabled' if (paths['phxgpu_dst'] / 'nvmtl' / 'radv_vcn_encode.enabled').exists() else 'missing'}")
+    print(f"PhxGPU OTA backup  : {'present (' + str(ota_backup_path) + ')' if ota_backup_ok else 'not created yet'}")
     print(f"Firmware blobs     : {len(fw_bins)} .bin files in {fw_dir}")
-    print(f"first_archive      : {'present' if FIRST_ARCHIVE.exists() else 'not created'}")
+    print(f"first_archive      : {'present' if paths['first_archive'].exists() else 'not created'}")
     for plist_name in CORE_DAEMON_PLISTS + (HDMI_DAEMON_PLIST,):
-        plist_state = "installed" if (LAUNCH_DAEMONS_DIR / plist_name).is_file() else "not installed"
+        plist_state = "installed" if (paths["launch_daemons_dir"] / plist_name).is_file() else "not installed"
         print(f"LaunchDaemon       : {plist_name} ({plist_state})")
-    icon_state = "installed" if (LAUNCH_AGENTS_DIR / ICON_AGENT_PLIST).is_file() else "not installed"
+    icon_state = "installed" if (paths["launch_agents_dir"] / ICON_AGENT_PLIST).is_file() else "not installed"
     print(f"LaunchAgent        : {ICON_AGENT_PLIST} ({icon_state})")
     return 0
 
 
 def cmd_install(parsed_args):
+    paths = build_paths(parsed_args.root)
     dry_run = parsed_args.dry_run
     pkg_root = resolve_pkg_root(parsed_args.pkg_root)
     env_info = detect_host_environment()
 
-    print(f"== Strix Point Radeon macOS Installer (pkg_root={pkg_root}, dry_run={dry_run}) ==")
-    if not dry_run and os.geteuid() != 0:
+    print(f"== Strix Point Radeon macOS Installer (pkg_root={pkg_root}, root={paths['root_base']}, dry_run={dry_run}) ==")
+    if not dry_run and not paths["is_fake_root"] and os.geteuid() != 0:
         print("ERROR: install requires root privileges (run with sudo)", file=sys.stderr)
         return 1
     if env_info["arch"] != "x86_64":
@@ -311,18 +443,19 @@ def cmd_install(parsed_args):
         print("WARN: SIP appears enabled; loading custom AuxKC kexts requires csr-active-config=0x87F")
     if not env_info["phxbringup_loaded"] or not env_info["has_phxdebug"]:
         print("WARN: PhxBringup is not loaded or phxdebug=1 is missing in current boot-args")
-        if not parsed_args.force_stage and not dry_run:
+        if not parsed_args.force_stage and not dry_run and not paths["is_fake_root"]:
             print("ERROR: load PhxBringup.kext with phxdebug=1 in OpenCore first, or pass --force-stage to deploy ahead of reboot", file=sys.stderr)
             return 1
 
-    bucket_dir = make_trash_bucket("strix_gpu_install_replaced", dry_run=dry_run)
-    backup_first_archive(dry_run=dry_run)
+    bucket_dir = make_trash_bucket("strix_gpu_install_replaced", paths, dry_run=dry_run)
+    backup_first_archive(paths, dry_run=dry_run)
 
     fw_script = REPO_ROOT / "scripts" / "fetch-amdgpu-fw.sh"
-    fw_dst = GPU_HOME / "fw"
+    fw_dst = paths["gpu_home"] / "fw"
+    offline_fw_arg = parsed_args.offline_fw or os.environ.get("STRIX_OFFLINE_FW", "")
     if not parsed_args.skip_firmware:
-        if parsed_args.offline_fw:
-            offline_dir = pathlib.Path(parsed_args.offline_fw).resolve()
+        if offline_fw_arg:
+            offline_dir = pathlib.Path(offline_fw_arg).resolve()
             if not offline_dir.is_dir():
                 print(f"ERROR: offline firmware directory not found: {offline_dir}", file=sys.stderr)
                 return 1
@@ -342,37 +475,46 @@ def cmd_install(parsed_args):
             print(f"ERROR: firmware step failed: {err_fw.strip()}", file=sys.stderr)
             return 1
 
+    phxgpu_dst = paths["phxgpu_dst"]
+    gpubundles_dir = paths["gpubundles_dir"]
+    video_plugins_dir = paths["video_plugins_dir"]
+    gpu_home = paths["gpu_home"]
+    libexec_dir = paths["libexec_dir"]
+    extensions_dir = paths["extensions_dir"]
+    launch_daemons_dir = paths["launch_daemons_dir"]
+    launch_agents_dir = paths["launch_agents_dir"]
+
     phxgpu_src = find_first_existing((pkg_root / "PhxGPU", pkg_root / "gpubundles" / "PhxGPU"))
     if phxgpu_src:
-        copy_item_replace(phxgpu_src, PHXGPU_DST, bucket_dir, dry_run=dry_run)
+        copy_item_replace(phxgpu_src, phxgpu_dst, bucket_dir, dry_run=dry_run)
     else:
         print("WARN: prebuilt PhxGPU/ bundle directory not found in pkg_root; deploying individual runtime files where available")
         if not dry_run:
-            (PHXGPU_DST / "nvmtl").mkdir(parents=True, exist_ok=True)
+            (phxgpu_dst / "nvmtl").mkdir(parents=True, exist_ok=True)
 
     libvcnvt_src = find_first_existing((
         pkg_root / "userspace" / "libvcnvt.dylib",
         pkg_root / "PhxGPU" / "nvmtl" / "libvcnvt.dylib",
     ))
     if libvcnvt_src:
-        copy_item_replace(libvcnvt_src, PHXGPU_DST / "nvmtl" / "libvcnvt.dylib", bucket_dir, dry_run=dry_run)
+        copy_item_replace(libvcnvt_src, phxgpu_dst / "nvmtl" / "libvcnvt.dylib", bucket_dir, dry_run=dry_run)
 
     icd_src = find_first_existing((
         pkg_root / "config" / "radeon_icd.json",
         REPO_ROOT / "config" / "radeon_icd.json",
     ))
     if icd_src:
-        copy_item_replace(icd_src, PHXGPU_DST / "nvmtl" / "radeon_icd.json", bucket_dir, dry_run=dry_run)
+        copy_item_replace(icd_src, phxgpu_dst / "nvmtl" / "radeon_icd.json", bucket_dir, dry_run=dry_run)
 
-    set_symlink(GPUBUNDLES_DIR / "NVMTLDriver.bundle", PHXGPU_DST / "NVMTLDriver.bundle", bucket_dir, dry_run=dry_run)
-    set_symlink(GPUBUNDLES_DIR / "nvmtl", PHXGPU_DST / "nvmtl", bucket_dir, dry_run=dry_run)
+    set_symlink(gpubundles_dir / "NVMTLDriver.bundle", phxgpu_dst / "NVMTLDriver.bundle", bucket_dir, dry_run=dry_run)
+    set_symlink(gpubundles_dir / "nvmtl", phxgpu_dst / "nvmtl", bucket_dir, dry_run=dry_run)
 
     allow_src = find_first_existing((
         pkg_root / "config" / "nvmtl-allow.txt",
         REPO_ROOT / "config" / "nvmtl-allow.txt",
     ))
     if allow_src:
-        copy_item_replace(allow_src, GPUBUNDLES_DIR / "nvmtl-allow.txt", bucket_dir, dry_run=dry_run)
+        copy_item_replace(allow_src, gpubundles_dir / "nvmtl-allow.txt", bucket_dir, dry_run=dry_run)
 
     vcn_bundle_src = find_first_existing((
         pkg_root / "StrixVCNDecoder.bundle",
@@ -380,8 +522,8 @@ def cmd_install(parsed_args):
         pkg_root / "userspace" / "StrixVCNDecoder.bundle",
     ))
     if vcn_bundle_src:
-        copy_item_replace(vcn_bundle_src, PHXGPU_DST / "nvmtl" / "StrixVCNDecoder.bundle", bucket_dir, dry_run=dry_run)
-        copy_item_replace(vcn_bundle_src, VIDEO_PLUGINS_DIR / "StrixVCNDecoder.bundle", bucket_dir, dry_run=dry_run)
+        copy_item_replace(vcn_bundle_src, phxgpu_dst / "nvmtl" / "StrixVCNDecoder.bundle", bucket_dir, dry_run=dry_run)
+        copy_item_replace(vcn_bundle_src, video_plugins_dir / "StrixVCNDecoder.bundle", bucket_dir, dry_run=dry_run)
     else:
         print("WARN: StrixVCNDecoder.bundle not found in pkg_root; VideoToolbox VCN plugin skipped")
 
@@ -391,9 +533,9 @@ def cmd_install(parsed_args):
         pkg_root / "userspace" / "StrixVCNEncoder.bundle",
     ))
     if vcn_enc_src:
-        copy_item_replace(vcn_enc_src, PHXGPU_DST / "nvmtl" / "StrixVCNEncoder.bundle", bucket_dir, dry_run=dry_run)
-        copy_item_replace(vcn_enc_src, VIDEO_PLUGINS_DIR / "StrixVCNEncoder.bundle", bucket_dir, dry_run=dry_run)
-        enc_flag_path = PHXGPU_DST / "nvmtl" / "radv_vcn_encode.enabled"
+        copy_item_replace(vcn_enc_src, phxgpu_dst / "nvmtl" / "StrixVCNEncoder.bundle", bucket_dir, dry_run=dry_run)
+        copy_item_replace(vcn_enc_src, video_plugins_dir / "StrixVCNEncoder.bundle", bucket_dir, dry_run=dry_run)
+        enc_flag_path = phxgpu_dst / "nvmtl" / "radv_vcn_encode.enabled"
         if dry_run:
             print(f"[dry-run] touch {enc_flag_path}")
         else:
@@ -405,23 +547,23 @@ def cmd_install(parsed_args):
     for script_name in ("phxboot.sh", "phxwake.sh", "bringup5.sh", "full.sh", "fetch-amdgpu-fw.sh", "generate-display-override.py"):
         script_src = REPO_ROOT / "scripts" / script_name
         if script_src.is_file():
-            copy_item_replace(script_src, GPU_HOME / script_name, bucket_dir, dry_run=dry_run)
+            copy_item_replace(script_src, gpu_home / script_name, bucket_dir, dry_run=dry_run)
             if not dry_run:
-                os.chmod(str(GPU_HOME / script_name), 0o755)
+                os.chmod(str(gpu_home / script_name), 0o755)
 
-    copy_item_replace(REPO_ROOT / "scripts" / "phxgcg.sh", GPU_HOME / "phxgcg" / "phxgcg.sh", bucket_dir, dry_run=dry_run)
+    copy_item_replace(REPO_ROOT / "scripts" / "phxgcg.sh", gpu_home / "phxgcg" / "phxgcg.sh", bucket_dir, dry_run=dry_run)
     if not dry_run:
-        os.chmod(str(GPU_HOME / "phxgcg" / "phxgcg.sh"), 0o755)
+        os.chmod(str(gpu_home / "phxgcg" / "phxgcg.sh"), 0o755)
 
     user_bin_map = (
-        ("phxctl", GPU_HOME / "phxctl" / "phxctl", 0o755),
-        ("fwplan", GPU_HOME / "phxctl" / "fwplan", 0o755),
-        ("mesboot", GPU_HOME / "phxctl" / "mesboot", 0o755),
-        ("phxwake_fast", GPU_HOME / "phxctl" / "phxwake_fast", 0o755),
-        ("phxhdmi", GPU_HOME / "phxctl" / "phxhdmi", 0o755),
-        ("regdump96", GPU_HOME / "phxgcg" / "regdump96", 0o755),
-        ("vcn_settle", GPU_HOME / "vcn_settle", 0o755),
-        ("phxwaked", LIBEXEC_DIR / "phxwaked", 0o755),
+        ("phxctl", gpu_home / "phxctl" / "phxctl", 0o755),
+        ("fwplan", gpu_home / "phxctl" / "fwplan", 0o755),
+        ("mesboot", gpu_home / "phxctl" / "mesboot", 0o755),
+        ("phxwake_fast", gpu_home / "phxctl" / "phxwake_fast", 0o755),
+        ("phxhdmi", gpu_home / "phxctl" / "phxhdmi", 0o755),
+        ("regdump96", gpu_home / "phxgcg" / "regdump96", 0o755),
+        ("vcn_settle", gpu_home / "vcn_settle", 0o755),
+        ("phxwaked", libexec_dir / "phxwaked", 0o755),
     )
     for bin_name, dst_bin, perm_mode in user_bin_map:
         bin_src = find_first_existing((
@@ -442,27 +584,29 @@ def cmd_install(parsed_args):
             pkg_root / "bin" / "icon_warmup",
         ))
         if icon_src:
-            copy_item_replace(icon_src, LIBEXEC_DIR / "icon_warmup", bucket_dir, dry_run=dry_run)
+            copy_item_replace(icon_src, libexec_dir / "icon_warmup", bucket_dir, dry_run=dry_run)
             if not dry_run:
-                os.chmod(str(LIBEXEC_DIR / "icon_warmup"), 0o755)
+                os.chmod(str(libexec_dir / "icon_warmup"), 0o755)
 
     ffmpeg_src = find_first_existing((pkg_root / "ffmpeg", pkg_root / "gpu" / "ffmpeg"))
     if ffmpeg_src:
-        copy_item_replace(ffmpeg_src, GPU_HOME / "ffmpeg", bucket_dir, dry_run=dry_run)
+        copy_item_replace(ffmpeg_src, gpu_home / "ffmpeg", bucket_dir, dry_run=dry_run)
     vkshim_src = find_first_existing((pkg_root / "userspace" / "libvulkan.dylib",))
     if vkshim_src:
-        copy_item_replace(vkshim_src, GPU_HOME / "ffmpeg" / "lib" / "libvulkan.dylib", bucket_dir, dry_run=dry_run)
+        copy_item_replace(vkshim_src, gpu_home / "ffmpeg" / "lib" / "libvulkan.dylib", bucket_dir, dry_run=dry_run)
 
     flag_names = ["phxboot-m2", "phxboot-vcn", "phxboot-gpucopy", "phxboot-apps"]
     if parsed_args.with_hdmi:
         flag_names.append("phxhdmi-on")
     for flag_name in flag_names:
-        flag_path = GPU_HOME / flag_name
+        flag_path = gpu_home / flag_name
         if dry_run:
             print(f"[dry-run] touch {flag_path}")
         else:
             flag_path.parent.mkdir(parents=True, exist_ok=True)
             flag_path.touch()
+
+    create_ota_phxgpu_backup(paths, dry_run=dry_run)
 
     installed_kexts = []
     for kext_name in ("PhxAccel.kext", "StrixAMDFB.kext"):
@@ -471,16 +615,16 @@ def cmd_install(parsed_args):
             pkg_root / kext_name,
         ))
         if kext_src:
-            dst_kext = EXTENSIONS_DIR / kext_name
+            dst_kext = extensions_dir / kext_name
             copy_item_replace(kext_src, dst_kext, bucket_dir, dry_run=dry_run)
-            run_cmd(["/usr/sbin/chown", "-R", "root:wheel", str(dst_kext)], dry_run=dry_run)
+            run_sys_cmd(["/usr/sbin/chown", "-R", "root:wheel", str(dst_kext)], paths, dry_run=dry_run)
             run_cmd(["/bin/chmod", "-R", "755", str(dst_kext)], dry_run=dry_run)
             installed_kexts.append(kext_name)
         else:
             print(f"WARN: {kext_name} not found in pkg_root")
 
     if installed_kexts:
-        rc_km, out_km, err_km = run_cmd(KMUTIL_AUX_CMD, dry_run=dry_run)
+        rc_km, out_km, err_km = run_sys_cmd(KMUTIL_AUX_CMD, paths, dry_run=dry_run)
         if out_km:
             print(out_km.rstrip())
         if rc_km != 0:
@@ -489,66 +633,72 @@ def cmd_install(parsed_args):
 
     for plist_name in CORE_DAEMON_PLISTS:
         plist_src = REPO_ROOT / "launchd" / plist_name
-        plist_dst = LAUNCH_DAEMONS_DIR / plist_name
+        plist_dst = launch_daemons_dir / plist_name
         copy_item_replace(plist_src, plist_dst, bucket_dir, dry_run=dry_run)
-        run_cmd(["/usr/sbin/chown", "root:wheel", str(plist_dst)], dry_run=dry_run)
+        run_sys_cmd(["/usr/sbin/chown", "root:wheel", str(plist_dst)], paths, dry_run=dry_run)
         run_cmd(["/bin/chmod", "644", str(plist_dst)], dry_run=dry_run)
 
     if parsed_args.with_hdmi:
         hdmi_plist_src = REPO_ROOT / "launchd" / "optional" / HDMI_DAEMON_PLIST
-        hdmi_plist_dst = LAUNCH_DAEMONS_DIR / HDMI_DAEMON_PLIST
+        hdmi_plist_dst = launch_daemons_dir / HDMI_DAEMON_PLIST
         copy_item_replace(hdmi_plist_src, hdmi_plist_dst, bucket_dir, dry_run=dry_run)
-        run_cmd(["/usr/sbin/chown", "root:wheel", str(hdmi_plist_dst)], dry_run=dry_run)
+        run_sys_cmd(["/usr/sbin/chown", "root:wheel", str(hdmi_plist_dst)], paths, dry_run=dry_run)
         run_cmd(["/bin/chmod", "644", str(hdmi_plist_dst)], dry_run=dry_run)
 
     if parsed_args.with_icon_warmup:
         icon_plist_src = REPO_ROOT / "launchd" / "optional" / ICON_AGENT_PLIST
-        icon_plist_dst = LAUNCH_AGENTS_DIR / ICON_AGENT_PLIST
+        icon_plist_dst = launch_agents_dir / ICON_AGENT_PLIST
         copy_item_replace(icon_plist_src, icon_plist_dst, bucket_dir, dry_run=dry_run)
-        run_cmd(["/usr/sbin/chown", "root:wheel", str(icon_plist_dst)], dry_run=dry_run)
+        run_sys_cmd(["/usr/sbin/chown", "root:wheel", str(icon_plist_dst)], paths, dry_run=dry_run)
         run_cmd(["/bin/chmod", "644", str(icon_plist_dst)], dry_run=dry_run)
 
-    run_cmd(["/usr/sbin/nvram", "phxfb-boot=1"], dry_run=dry_run)
-    run_cmd(["/usr/sbin/nvram", "IONVRAM-FORCESYNCNOW-PROPERTY=phxfb-boot"], dry_run=dry_run)
+    run_sys_cmd(["/usr/sbin/nvram", "phxfb-boot=1"], paths, dry_run=dry_run)
+    run_sys_cmd(["/usr/sbin/nvram", "IONVRAM-FORCESYNCNOW-PROPERTY=phxfb-boot"], paths, dry_run=dry_run)
     print_opencore_checklist(parsed_args.with_tongfang_ec_note)
     print("")
     print("Install step complete. Verify your OpenCore EFI items above, then reboot.")
+    print("Check status anytime with: ./install.sh status")
+    print("Rollback anytime with    : sudo ./install.sh rollback")
     return 0
 
 
-def cmd_uninstall(parsed_args):
+def cmd_uninstall(parsed_args, force_restore=False):
+    paths = build_paths(parsed_args.root)
     dry_run = parsed_args.dry_run
-    print(f"== Strix Point Radeon macOS Uninstaller (dry_run={dry_run}, restore_archive={parsed_args.restore_archive}) ==")
-    if not dry_run and os.geteuid() != 0:
+    restore_archive = force_restore or getattr(parsed_args, "restore_archive", False)
+    action_label = "Rollback" if force_restore else "Uninstaller"
+    print(f"== Strix Point Radeon macOS {action_label} (root={paths['root_base']}, dry_run={dry_run}, restore_archive={restore_archive}) ==")
+    if not dry_run and not paths["is_fake_root"] and os.geteuid() != 0:
         print("ERROR: uninstall requires root privileges (run with sudo)", file=sys.stderr)
         return 1
 
-    bucket_dir = make_trash_bucket("strix_gpu_uninstall", dry_run=dry_run)
+    bucket_dir = make_trash_bucket("strix_gpu_uninstall", paths, dry_run=dry_run)
     remove_targets = (
-        LAUNCH_DAEMONS_DIR / "local.phxboot.plist",
-        LAUNCH_DAEMONS_DIR / "local.phxwake.plist",
-        LAUNCH_DAEMONS_DIR / "local.phxgcg.plist",
-        LAUNCH_DAEMONS_DIR / HDMI_DAEMON_PLIST,
-        LAUNCH_AGENTS_DIR / ICON_AGENT_PLIST,
-        EXTENSIONS_DIR / "PhxAccel.kext",
-        EXTENSIONS_DIR / "StrixAMDFB.kext",
-        GPUBUNDLES_DIR / "NVMTLDriver.bundle",
-        GPUBUNDLES_DIR / "nvmtl",
-        GPUBUNDLES_DIR / "nvmtl-allow.txt",
-        PHXGPU_DST,
-        VIDEO_PLUGINS_DIR / "StrixVCNDecoder.bundle",
-        VIDEO_PLUGINS_DIR / "StrixVCNEncoder.bundle",
-        LIBEXEC_DIR / "phxwaked",
-        LIBEXEC_DIR / "icon_warmup",
-        GPU_HOME,
+        paths["launch_daemons_dir"] / "local.phxboot.plist",
+        paths["launch_daemons_dir"] / "local.phxwake.plist",
+        paths["launch_daemons_dir"] / "local.phxgcg.plist",
+        paths["launch_daemons_dir"] / HDMI_DAEMON_PLIST,
+        paths["launch_agents_dir"] / ICON_AGENT_PLIST,
+        paths["extensions_dir"] / "PhxAccel.kext",
+        paths["extensions_dir"] / "StrixAMDFB.kext",
+        paths["gpubundles_dir"] / "NVMTLDriver.bundle",
+        paths["gpubundles_dir"] / "nvmtl",
+        paths["gpubundles_dir"] / "nvmtl-allow.txt",
+        paths["phxgpu_dst"],
+        paths["video_plugins_dir"] / "StrixVCNDecoder.bundle",
+        paths["video_plugins_dir"] / "StrixVCNEncoder.bundle",
+        paths["libexec_dir"] / "phxwaked",
+        paths["libexec_dir"] / "icon_warmup",
+        paths["gpu_home"],
     )
     for target_path in remove_targets:
         if move_to_trash(target_path, bucket_dir, dry_run=dry_run):
             print(f"[trash] moved {target_path}")
 
-    if parsed_args.restore_archive:
-        if not FIRST_ARCHIVE.is_dir():
-            print(f"WARN: first_archive not found at {FIRST_ARCHIVE}; skipping restore")
+    first_archive = paths["first_archive"]
+    if restore_archive:
+        if not first_archive.is_dir():
+            print(f"WARN: first_archive not found at {first_archive}; skipping restore")
         else:
             for top_rel in (
                 "Library/Extensions/PhxAccel.kext",
@@ -563,20 +713,20 @@ def cmd_uninstall(parsed_args):
                 f"Library/LaunchDaemons/{HDMI_DAEMON_PLIST}",
                 f"Library/LaunchAgents/{ICON_AGENT_PLIST}",
             ):
-                src_archived = FIRST_ARCHIVE / top_rel
-                dst_live = pathlib.Path("/") / top_rel
+                src_archived = first_archive / top_rel
+                dst_live = paths["root_base"] / top_rel
                 if src_archived.exists() or src_archived.is_symlink():
                     copy_item_replace(src_archived, dst_live, bucket_dir, dry_run=dry_run)
                     print(f"[restore] restored {dst_live}")
 
-    run_cmd(["/usr/sbin/nvram", "-d", "phxfb-boot"], dry_run=dry_run)
-    rc_km, out_km, err_km = run_cmd(KMUTIL_AUX_CMD, dry_run=dry_run)
+    run_sys_cmd(["/usr/sbin/nvram", "-d", "phxfb-boot"], paths, dry_run=dry_run)
+    rc_km, out_km, err_km = run_sys_cmd(KMUTIL_AUX_CMD, paths, dry_run=dry_run)
     if out_km:
         print(out_km.rstrip())
     if rc_km != 0:
         print(f"ERROR: kmutil clean AuxKC rebuild failed: {err_km.strip()}", file=sys.stderr)
         return 1
-    print(f"Uninstall complete. Removed items were safely moved to {bucket_dir}. Reboot to apply.")
+    print(f"{action_label} complete. Removed items were safely moved to {bucket_dir}. Reboot to apply.")
     return 0
 
 
@@ -587,11 +737,13 @@ def build_arg_parser():
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("status", help="Inspect current macOS GPU stack state (read-only)")
+    status_parser = subparsers.add_parser("status", help="Inspect current macOS GPU stack state (read-only)")
+    status_parser.add_argument("--root", default="", help="Optional fake root directory for staging inspection")
 
     install_parser = subparsers.add_parser("install", help="Install kexts, firmware, userspace tools, and LaunchDaemons")
     install_parser.add_argument("--dry-run", action="store_true", help="Print planned actions without modifying the system")
     install_parser.add_argument("--pkg-root", default="", help="Path to prebuilt release bundle or dist directory")
+    install_parser.add_argument("--root", default="", help="Optional fake root directory for non-destructive staging test")
     install_parser.add_argument("--with-hdmi", action="store_true", help="Enable optional phxhdmi external HDMI daemon and flag")
     install_parser.add_argument("--with-icon-warmup", action="store_true", help="Install optional icon_warmup LaunchAgent")
     install_parser.add_argument("--with-tongfang-ec-note", action="store_true", help="Include TongFang EC boot-arg reminder in OpenCore checklist")
@@ -601,7 +753,12 @@ def build_arg_parser():
 
     uninstall_parser = subparsers.add_parser("uninstall", help="Safely move installed GPU stack to ~/.Trash and rebuild AuxKC")
     uninstall_parser.add_argument("--dry-run", action="store_true", help="Print planned uninstall actions without modifying the system")
+    uninstall_parser.add_argument("--root", default="", help="Optional fake root directory for non-destructive uninstall test")
     uninstall_parser.add_argument("--restore-archive", action="store_true", help="Restore backed-up files from /Users/Shared/gpu_backup/first_archive")
+
+    rollback_parser = subparsers.add_parser("rollback", help="Move installed GPU stack to Trash and restore first_archive")
+    rollback_parser.add_argument("--dry-run", action="store_true", help="Print planned rollback actions without modifying the system")
+    rollback_parser.add_argument("--root", default="", help="Optional fake root directory for non-destructive rollback test")
     return parser
 
 
@@ -614,6 +771,8 @@ def main():
         return cmd_install(parsed_args)
     if parsed_args.command == "uninstall":
         return cmd_uninstall(parsed_args)
+    if parsed_args.command == "rollback":
+        return cmd_uninstall(parsed_args, force_restore=True)
     return 2
 
 

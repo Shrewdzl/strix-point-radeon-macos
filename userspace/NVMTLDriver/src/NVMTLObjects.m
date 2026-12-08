@@ -364,24 +364,35 @@ static BOOL nvmtl_resset_grow_locked(NVMTLResSet *resSet) {
     const uint32_t nextCap = oldCap * 2u;
     void **nextSlots = (void **)calloc(nextCap, sizeof(void *));
     if (!nextSlots) return NO;
+    uint8_t *nextFlags = (uint8_t *)calloc(nextCap, sizeof(uint8_t));
+    if (!nextFlags) {
+        free(nextSlots);
+        return NO;
+    }
     const uint32_t nextMask = nextCap - 1u;
     void **oldSlots = resSet->_slots;
+    uint8_t *oldFlags = resSet->_flags;
     for (uint32_t pos = 0; pos < oldCap; pos++) {
         void *entry = oldSlots[pos];
         if (!entry) continue;
         uint32_t slot = nvmtl_resset_hash(entry, nextMask);
         while (nextSlots[slot]) slot = (slot + 1u) & nextMask;
         nextSlots[slot] = entry;
+        nextFlags[slot] = oldFlags ? oldFlags[pos] : 1u;
     }
     if (oldSlots != resSet->_inlineSlots) free(oldSlots);
     else memset(resSet->_inlineSlots, 0, sizeof resSet->_inlineSlots);
+    if (oldFlags && oldFlags != resSet->_inlineFlags) free(oldFlags);
+    else memset(resSet->_inlineFlags, 0, sizeof resSet->_inlineFlags);
     resSet->_slots = nextSlots;
+    resSet->_flags = nextFlags;
     resSet->_cap = nextCap;
     return YES;
 }
 - (instancetype)init {
     if ((self = [super init])) {
         _slots = _inlineSlots;
+        _flags = _inlineFlags;
         _cap = 128;
     }
     return self;
@@ -392,13 +403,18 @@ static BOOL nvmtl_resset_grow_locked(NVMTLResSet *resSet) {
             uint32_t targetCap = 256;
             while (targetCap < (uint32_t)numItems * 2u && targetCap < (1u << 24)) targetCap <<= 1;
             void **table = (void **)calloc(targetCap, sizeof(void *));
-            if (table) {
+            uint8_t *flagTable = table ? (uint8_t *)calloc(targetCap, sizeof(uint8_t)) : NULL;
+            if (table && flagTable) {
                 _slots = table;
+                _flags = flagTable;
                 _cap = targetCap;
                 return self;
             }
+            free(table);
+            free(flagTable);
         }
         _slots = _inlineSlots;
+        _flags = _inlineFlags;
         _cap = 128;
     }
     return self;
@@ -485,18 +501,21 @@ static inline BOOL nvmtl_obj_is_copy_candidate_cls(__unsafe_unretained id obj, C
     }
     return gResSetPinClass != Nil && objClass == gResSetPinClass;
 }
-void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretained id obj) {
+static void nvmtl_resset_add_mode(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretained id obj, uint8_t isWritten) {
     if (!resSet || !obj) return;
     void *target = (__bridge void *)obj;
     os_unfair_lock_lock(&resSet->_lk);
     if (!resSet->_slots) {
         resSet->_slots = resSet->_inlineSlots;
+        resSet->_flags = resSet->_inlineFlags;
         resSet->_cap = 128;
     }
+    if (!resSet->_flags) resSet->_flags = resSet->_inlineFlags;
     uint32_t mask = resSet->_cap - 1u;
     uint32_t slot = nvmtl_resset_hash(target, mask);
     while (resSet->_slots[slot]) {
         if (resSet->_slots[slot] == target) {
+            if (isWritten && !resSet->_flags[slot]) resSet->_flags[slot] = 1u;
             os_unfair_lock_unlock(&resSet->_lk);
             return;
         }
@@ -512,6 +531,7 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
         while (resSet->_slots[slot]) slot = (slot + 1u) & mask;
     }
     resSet->_slots[slot] = (__bridge_retained void *)obj;
+    resSet->_flags[slot] = isWritten;
     resSet->_count++;
     const Class objClass = object_getClass(obj);
     if (!resSet->_hasCopyCandidate && nvmtl_obj_is_copy_candidate_cls(obj, objClass)) {
@@ -520,7 +540,33 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
     os_unfair_lock_unlock(&resSet->_lk);
     nvmtl_resref_cls(obj, objClass, 1);
 }
+void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretained id obj) {
+    nvmtl_resset_add_mode(resSet, obj, 1u);
+}
+void nvmtl_resset_add_ro(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretained id obj) {
+    nvmtl_resset_add_mode(resSet, obj, 0u);
+}
 - (void)addObject:(id)obj { nvmtl_resset_add(self, obj); }
+- (void)addReadOnlyObject:(id)obj { nvmtl_resset_add_ro(self, obj); }
+- (BOOL)nvmtlIsBufferWritten:(id)obj {
+    if (!obj) return NO;
+    void *target = (__bridge void *)obj;
+    BOOL writtenFlag = NO;
+    os_unfair_lock_lock(&_lk);
+    if (_slots && _count) {
+        const uint32_t mask = _cap - 1u;
+        uint32_t slot = nvmtl_resset_hash(target, mask);
+        while (_slots[slot]) {
+            if (_slots[slot] == target) {
+                writtenFlag = !_flags || _flags[slot] != 0u;
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+    os_unfair_lock_unlock(&_lk);
+    return writtenFlag;
+}
 - (void)removeObject:(id)obj {
     if (!obj) return;
     void *target = (__bridge void *)obj;
@@ -533,6 +579,7 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
             if (_slots[slot] == target) {
                 removed = _slots[slot];
                 _slots[slot] = NULL;
+                if (_flags) _flags[slot] = 0u;
                 _count--;
                 if (_count == 0) __atomic_store_n(&_hasCopyCandidate, NO, __ATOMIC_RELEASE);
                 uint32_t hole = slot;
@@ -542,6 +589,10 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
                     if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
                         _slots[hole] = _slots[cur];
                         _slots[cur] = NULL;
+                        if (_flags) {
+                            _flags[hole] = _flags[cur];
+                            _flags[cur] = 0u;
+                        }
                         hole = cur;
                     }
                     cur = (cur + 1u) & mask;
@@ -560,6 +611,7 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
 - (void)removeAllObjects {
     void *stackCopy[128];
     void **oldSlots = NULL;
+    uint8_t *oldFlags = NULL;
     uint32_t oldCap = 0;
     BOOL freeOld = NO;
     os_unfair_lock_lock(&_lk);
@@ -567,13 +619,17 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
         if (_slots == _inlineSlots) {
             memcpy(stackCopy, _inlineSlots, sizeof _inlineSlots);
             memset(_inlineSlots, 0, sizeof _inlineSlots);
+            memset(_inlineFlags, 0, sizeof _inlineFlags);
             oldSlots = stackCopy;
             oldCap = 128;
         } else {
             oldSlots = _slots;
+            oldFlags = (_flags && _flags != _inlineFlags) ? _flags : NULL;
             oldCap = _cap;
             freeOld = YES;
             _slots = _inlineSlots;
+            _flags = _inlineFlags;
+            memset(_inlineFlags, 0, sizeof _inlineFlags);
             _cap = 128;
         }
         _count = 0;
@@ -589,6 +645,7 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
             }
         }
         if (freeOld) free(oldSlots);
+        if (oldFlags) free(oldFlags);
     }
 }
 - (id)copyWithZone:(NSZone *)zone {
@@ -599,15 +656,23 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
     if (_count && _slots) {
         if (_cap > 128) {
             void **table = (void **)calloc(_cap, sizeof(void *));
-            if (table) {
+            uint8_t *flagTable = table ? (uint8_t *)calloc(_cap, sizeof(uint8_t)) : NULL;
+            if (table && flagTable) {
                 copied->_slots = table;
+                copied->_flags = flagTable;
                 copied->_cap = _cap;
+            } else {
+                free(table);
+                free(flagTable);
             }
         }
         if (copied->_cap == _cap) {
             for (uint32_t pos = 0; pos < _cap; pos++) {
                 void *entry = _slots[pos];
-                if (entry) copied->_slots[pos] = (__bridge_retained void *)(__bridge id)entry;
+                if (entry) {
+                    copied->_slots[pos] = (__bridge_retained void *)(__bridge id)entry;
+                    if (copied->_flags) copied->_flags[pos] = _flags ? _flags[pos] : 1u;
+                }
             }
             copied->_count = _count;
             copied->_hasCopyCandidate = _hasCopyCandidate;
@@ -628,8 +693,11 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
         if (_count) {
             memcpy(taken->_inlineSlots, _inlineSlots, sizeof _inlineSlots);
             memset(_inlineSlots, 0, sizeof _inlineSlots);
+            memcpy(taken->_inlineFlags, _inlineFlags, sizeof _inlineFlags);
+            memset(_inlineFlags, 0, sizeof _inlineFlags);
         }
         taken->_slots = taken->_inlineSlots;
+        taken->_flags = taken->_inlineFlags;
         taken->_cap = 128;
         taken->_count = _count;
         taken->_hasCopyCandidate = _hasCopyCandidate;
@@ -637,10 +705,13 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
         __atomic_store_n(&_hasCopyCandidate, NO, __ATOMIC_RELEASE);
     } else if (_slots) {
         taken->_slots = _slots;
+        taken->_flags = _flags;
         taken->_cap = _cap;
         taken->_count = _count;
         taken->_hasCopyCandidate = _hasCopyCandidate;
         _slots = _inlineSlots;
+        _flags = _inlineFlags;
+        memset(_inlineFlags, 0, sizeof _inlineFlags);
         _cap = 128;
         _count = 0;
         __atomic_store_n(&_hasCopyCandidate, NO, __ATOMIC_RELEASE);
@@ -659,6 +730,7 @@ void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *resSet, __unsafe_unretain
         }
         if (_slots != _inlineSlots) free(_slots);
     }
+    if (_flags && _flags != _inlineFlags) free(_flags);
 }
 @end
 
@@ -1649,11 +1721,26 @@ static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index) {
     NSArray *bindings = fn ? nvmtl_function_reflection(fn)[@"bindings"] : nil;
     if (![bindings isKindOfClass:[NSArray class]]) return NO;
     for (NSDictionary *b in bindings) {
-        if (![b isKindOfClass:[NSDictionary class]] || [b[@"metal_index"] unsignedLongValue] != index) continue;
+        if (![b isKindOfClass:[NSDictionary class]]) continue;
         NSString *kind = b[@"kind"], *access = b[@"access"];
         if (![kind isKindOfClass:[NSString class]] || [kind hasPrefix:@"Embedded"] || [kind isEqualToString:@"Buffer"] || [kind isEqualToString:@"Sampler"]
             || [kind isEqualToString:@"StaticSampler"]) continue;
-        if ([kind isEqualToString:@"StorageImage"] || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
+        const BOOL isArrayKind = [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImageArray"];
+        const NSUInteger baseIdx = [b[@"metal_index"] unsignedLongValue];
+        if (isArrayKind) {
+            id descDict = b[@"descriptor"];
+            const NSUInteger elemCount = [descDict isKindOfClass:[NSDictionary class]] && [descDict[@"count"] isKindOfClass:[NSNumber class]]
+                                       ? [descDict[@"count"] unsignedLongValue] : 0u;
+            if (elemCount) {
+                if (index < baseIdx || index - baseIdx >= elemCount) continue;
+            } else if (index < baseIdx || index >= 128u) {
+                continue;
+            }
+        } else if (baseIdx != index) {
+            continue;
+        }
+        if ([kind isEqualToString:@"StorageImage"] || [kind isEqualToString:@"StorageImageArray"]
+            || ([access isKindOfClass:[NSString class]] && ([access isEqualToString:@"Storage"] || [access isEqualToString:@"ReadWrite"] || [access isEqualToString:@"WriteOnly"]))) return YES;
     }
     return NO;
 }
@@ -2203,7 +2290,7 @@ static uint64_t nvmtl_shd_lazy_ns(void) {
     static int64_t v = -1;
     if (v < 0) {
         const char *e = getenv("NVMTL_WSSHADOW_COPYOUT"), *ms = getenv("NVMTL_WSSHADOW_COPYOUT_MS");
-        const int eager = (e && e[0] == '1') || nvmtl_strixarc_flag_exists("nvmtl-wsshadow-copyout");
+        const int eager = (e && e[0] == '1') || access("/Users/Shared/gpu/nvmtl-wsshadow-copyout", F_OK) == 0;
         const uint64_t m = (ms && *ms) ? strtoull(ms, NULL, 10) : 1000ull;
         v = eager ? 0 : (int64_t)(m * 1000000ull);
         nvlog("ws-shadow: copy-out %s", eager ? "after every part that writes (eager)" : "lazy - the whole shadow at most once per interval, at a part that writes");
@@ -5626,6 +5713,91 @@ static void nvmtl_hz_render_writes(__unsafe_unretained NVMTLCommandBuffer *cmdBu
     vkCmd->hz_tmask_ok[0] = vkCmd->hz_tmask_ok[1] = maskOk;
     if (maskOk) memcpy(vkCmd->hz_tmask, pipeObj->_p.gmask, sizeof vkCmd->hz_tmask);
     vkCmd->hz_wm_dirty = 1;
+}
+static uint32_t nvmtl_spirv_writable_buffers(const void *codeBytes, size_t byteLen) {
+    if (!codeBytes || (byteLen & 3u) || byteLen < 20u) return 0xffffffffu;
+    const uint32_t *words = (const uint32_t *)codeBytes;
+    const size_t wordCount = byteLen >> 2;
+    const uint32_t idBound = words[3];
+    if (words[0] != 0x07230203u || !idBound || idBound > (1u << 22)) return 0xffffffffu;
+    uint32_t *bindArr = (uint32_t *)calloc(idBound, sizeof *bindArr);
+    uint8_t *flagArr = (uint8_t *)calloc(idBound, 1u);
+    if (!bindArr || !flagArr) {
+        free(bindArr);
+        free(flagArr);
+        return 0xffffffffu;
+    }
+    int sawMemModel = 0;
+    int parseOk = 1;
+    uint32_t writeMask = 0u;
+    for (size_t cursor = 5u; cursor < wordCount;) {
+        const uint32_t instWords = words[cursor] >> 16;
+        const uint32_t opCode = words[cursor] & 0xffffu;
+        if (!instWords || cursor + instWords > wordCount) {
+            parseOk = 0;
+            break;
+        }
+        if (opCode == 54u) break;
+        if (opCode == 14u) {
+            if (instWords != 3u || words[cursor + 1u] != 0u) {
+                parseOk = 0;
+                break;
+            }
+            sawMemModel = 1;
+        } else if (opCode == 74u || opCode == 75u) {
+            parseOk = 0;
+            break;
+        } else if (opCode == 71u && instWords >= 3u && words[cursor + 1u] < idBound) {
+            const uint32_t targetId = words[cursor + 1u];
+            const uint32_t decKind = words[cursor + 2u];
+            if (decKind == 24u && instWords == 3u) flagArr[targetId] |= 2u;
+            else if (decKind == 33u && instWords == 4u) {
+                bindArr[targetId] = words[cursor + 3u];
+                flagArr[targetId] |= 1u;
+            } else if (decKind == 34u && instWords == 4u && (words[cursor + 3u] == 2u || words[cursor + 3u] == 3u)) {
+                flagArr[targetId] |= 4u;
+            }
+        } else if (opCode == 59u && instWords >= 4u) {
+            const uint32_t varId = words[cursor + 2u];
+            const uint32_t storageClass = words[cursor + 3u];
+            if (varId >= idBound) {
+                parseOk = 0;
+                break;
+            }
+            if (storageClass == 12u && !(flagArr[varId] & 4u)) {
+                if (!(flagArr[varId] & 1u)) {
+                    parseOk = 0;
+                    break;
+                }
+                const uint32_t slotBinding = bindArr[varId];
+                if (slotBinding < 32u) {
+                    if (!(flagArr[varId] & 2u)) writeMask |= 1u << slotBinding;
+                } else if (slotBinding != 641u) {
+                    parseOk = 0;
+                    break;
+                }
+            }
+        }
+        cursor += instWords;
+    }
+    free(bindArr);
+    free(flagArr);
+    return (parseOk && sawMemModel) ? writeMask : 0xffffffffu;
+}
+static uint32_t nvmtl_ps_writable_buffers(NVMTLComputePipelineState *pipeState) {
+    static int forceWriteAll = -1;
+    if (forceWriteAll < 0) {
+        const char *envStr = getenv("NVMTL_COMPUTE_WRITE_ALL");
+        forceWriteAll = envStr && envStr[0] == '1';
+    }
+    if (forceWriteAll || !pipeState || pipeState->_sassKernel) return 0xffffffffu;
+    if (!__atomic_load_n(&pipeState->_syncReady, __ATOMIC_ACQUIRE)) {
+        const nvmtl_hz_writes hzInfo = nvmtl_hz_fn_writes(pipeState->_function);
+        NSData *spirvBlob = [pipeState->_function isKindOfClass:[NVMTLFunction class]] ? pipeState->_function->_spirv : nil;
+        pipeState->_syncBuf = hzInfo.buf | nvmtl_spirv_writable_buffers(spirvBlob.bytes, spirvBlob.length);
+        __atomic_store_n(&pipeState->_syncReady, 1, __ATOMIC_RELEASE);
+    }
+    return pipeState->_syncBuf;
 }
 static void nvmtl_hz_compute_writes(NVMTLCommandBuffer *cb, NVMTLComputePipelineState *ps) {
     nvk_cmdbuf *c = &cb->_c;
@@ -10360,11 +10532,14 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     // usage wins. An indirect dispatch reaches them only through argument buffers, so nothing else moves them into the
     // layout a shader access needs; see nvmtlPrepareIndirectImages.
     NSMutableDictionary *_indirectImages;
-    NSData *_e78Key;
+    id _e78Key;
+    NSUInteger _tgFastIdx;
+    NSUInteger _tgFastLen;
     NVMTLComputePipelineState *_e78VarFor, *_e78VarSel;
     NSUInteger _e78NDisp; BOOL _e78Concurrent, _e78Loose;
     BOOL _g79Bar;
 }
+- (void)nvmtlMarkWrittenBuffers;
 @end
 enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MAX = 16 * 1024 };
 static BOOL nvmtl_bytes_ring_get(__unsafe_unretained NVMTLCommandBuffer *cmdBuf, NSUInteger byteLen, size_t *outOff, NVMTLBuffer * __unsafe_unretained *outBuf) {
@@ -10803,9 +10978,14 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
     if ((_samplers.count || _tgLen.count) && _e78VarSel && _e78VarFor == _ps && nvmtl_enc78_on(NVMTL_E78_H5)) {
         selected = _e78VarSel; nvmtl_enc78_count(E78C_VARHIT, 1);
     } else if (_samplers.count || _tgLen.count) {
-        if (!_e78Key || !nvmtl_enc78_on(NVMTL_E78_H5))
-            _e78Key = nvmtl_global_compute_sampler_key(_samplers, _tgLen);
-        NSData *key = _e78Key;
+        if (!_e78Key || !nvmtl_enc78_on(NVMTL_E78_H5)) {
+            if (_samplers.count == 0u && _tgLen.count == 1u && _tgFastIdx < 0x7FFFu && _tgFastLen < (1ull << 40)) {
+                _e78Key = @((((uint64_t)(_tgFastIdx + 1u)) << 40) | (uint64_t)_tgFastLen);
+            } else {
+                _e78Key = nvmtl_global_compute_sampler_key(_samplers, _tgLen);
+            }
+        }
+        id key = _e78Key;
         nvmtl_enc78_count(E78C_VARMISS, 1);
         @synchronized (_ps) {
             if (!_ps->_samplerVariants) _ps->_samplerVariants = [NSMutableDictionary new];
@@ -10817,6 +10997,12 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
                 NSData *spirv = nvmtl_translate_variant(_ps->_function, _samplers, _tgLen, &why);
                 if (spirv) {
                     selected = [NVMTLComputePipelineState new];
+                    selected->_function = _ps->_function;
+                    selected->_hzBuf = _ps->_hzBuf;
+                    memcpy(selected->_hzTex, _ps->_hzTex, sizeof _ps->_hzTex);
+                    selected->_hzReady = _ps->_hzReady;
+                    selected->_syncBuf = nvmtl_ps_writable_buffers(_ps) | nvmtl_spirv_writable_buffers(spirv.bytes, spirv.length);
+                    selected->_syncReady = 1;
                     if (nvmtl_vk_compute_pipeline_create(spirv.bytes, spirv.length, &selected->_p)) {
                         selected = nil; why = @"Vulkan compute pipeline creation failed";
                     }
@@ -10837,6 +11023,14 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
             }
         }
         _e78VarFor = _ps; _e78VarSel = selected;
+    }
+    if (selected != _ps && _cb && _cb->_resources) {
+        uint32_t extraMask = selected->_syncBuf & ~nvmtl_ps_writable_buffers(_ps);
+        while (extraMask) {
+            const unsigned slotIdx = (unsigned)__builtin_ctz(extraMask);
+            extraMask &= extraMask - 1u;
+            if (_baN[slotIdx] == 2 && _baObj[slotIdx]) [_cb->_resources addObject:_baObj[slotIdx]];
+        }
     }
     nvmtl_retain_resource(_cb, selected);
     nvmtl_bind_embedded_enc(_cb, NVMTL_SET_VERTEX, _ps->_function, self);
@@ -10892,8 +11086,8 @@ static int nvmtl_zprobe_on(void);
         return;
     }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    // the same buffer at the same index of this encoder is already held by the command buffer's set
-    if (i >= NVMTL_NBUFAT || _baObj[i] != (id)nb) [_cb->_resources addObject:nb];
+    if (i >= NVMTL_NBUFAT) [_cb->_resources addObject:nb];
+    else if (_baObj[i] != (id)nb) [(NVMTLResSet *)_cb->_resources addReadOnlyObject:nb];
     if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2; }
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("compute setBuffer: bind FAILED");
     if (nvmtl_zprobe_on()) {
@@ -11082,7 +11276,18 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     while (out[0] * out[1] * out[2] > 128 && out[2] % 2 == 0) out[2] /= 2;
     while (out[0] * out[1] * out[2] > 128 && out[0] > 32 && out[0] % 2 == 0) out[0] /= 2;
 }
+- (void)nvmtlMarkWrittenBuffers {
+    if (!_cb) return;
+    if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+    uint32_t writeMask = nvmtl_ps_writable_buffers(_ps);
+    while (writeMask) {
+        const unsigned slotIdx = (unsigned)__builtin_ctz(writeMask);
+        writeMask &= writeMask - 1u;
+        if (_baN[slotIdx] == 2 && _baObj[slotIdx]) [_cb->_resources addObject:_baObj[slotIdx]];
+    }
+}
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+    [self nvmtlMarkWrittenBuffers];
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
@@ -11108,6 +11313,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
+    [self nvmtlMarkWrittenBuffers];
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
@@ -11146,11 +11352,28 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
                          (unsigned long)w, (unsigned long)h);
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
+    static NSString *const kSmallTgIdx[16] = {
+        @"0", @"1", @"2", @"3", @"4", @"5", @"6", @"7",
+        @"8", @"9", @"10", @"11", @"12", @"13", @"14", @"15"
+    };
     if (!_tgLen) _tgLen = [NSMutableDictionary new];
     if (nvmtl_zprobe_on()) nvlog("ZENC tgMemory   idx %-3lu length %lu", (unsigned long)i, (unsigned long)len);
-    NSUInteger was = [_tgLen[@(i).stringValue] unsignedIntegerValue];
-    if (len) _tgLen[@(i).stringValue] = @(len);
-    else     [_tgLen removeObjectForKey:@(i).stringValue];
+    NSString *slotKey = i < 16u ? kSmallTgIdx[i] : @(i).stringValue;
+    NSUInteger was = [_tgLen[slotKey] unsignedIntegerValue];
+    if (len) {
+        _tgLen[slotKey] = @(len);
+        if (_tgLen.count == 1u) {
+            _tgFastIdx = i;
+            _tgFastLen = len;
+        }
+    } else {
+        [_tgLen removeObjectForKey:slotKey];
+        if (_tgLen.count == 1u) {
+            NSString *onlyKey = _tgLen.allKeys.firstObject;
+            _tgFastIdx = (NSUInteger)onlyKey.integerValue;
+            _tgFastLen = [_tgLen[onlyKey] unsignedIntegerValue];
+        }
+    }
     if (was != len) { _e78Key = nil; _e78VarSel = nil; }
 }
 // GPU-encoded dispatches (NVMTL_GPU_ICB=1). The threadgroup size a kernel recorded is only in the GPU record, and Vulkan needs it when the
@@ -11283,7 +11506,11 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
                          threadsPerThreadgroup:(MTLSize)tg {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
-    nvmtl_retain_resource(_cb, nb);
+    if (_cb) {
+        if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+        [(NVMTLResSet *)_cb->_resources addReadOnlyObject:nb];
+    }
+    [self nvmtlMarkWrittenBuffers];
     // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
     if (_ps && _ps->_sassOnly) {
         [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
@@ -11323,7 +11550,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     return YES;
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
-    nvmtl_retain_resource(_cb, r);
+    if (r && _cb && [(id)r isKindOfClass:[NVMTLBuffer class]] && !(u & MTLResourceUsageWrite)) {
+        if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+        [(NVMTLResSet *)_cb->_resources addReadOnlyObject:r];
+    } else {
+        nvmtl_retain_resource(_cb, r);
+    }
     nvmtl_hz_use(_cb, r, u);
     if ([(id)r isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *t = (NVMTLTexture *)r;

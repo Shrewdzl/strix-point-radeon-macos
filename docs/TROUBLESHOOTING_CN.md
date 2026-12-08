@@ -47,10 +47,13 @@
 ## 常用诊断
 
 ```bash
+./install.sh status                         # 一行查看驱动 / Metal / VCN / OTA 备份状态
 tail -n 100 /var/log/phxboot.log            # 开机 GPU 初始化日志
 ioreg -rc PhxAMDFB                           # 帧缓冲、屏幕与背光状态
 sysctl debug.phx_dvfs_status                 # 当前频率档位与电源配置
 ```
+
+若 macOS OTA 系统更新清空了 `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`，`phxboot.sh` 会在下次开机早期自动校验 `/Users/Shared/gpu/phxgpu_backup/PhxGPU.tgz`、还原 `PhxGPU` 与 `/Library/GPUBundles` 符号链接并保留加速配置重试一次。如果备份不存在，从 Release 包重新执行 `sudo ./install.sh` 即可。
 
 以下两个运行时开关可用于排查性能或稳定性问题（重启后恢复默认）：
 
@@ -58,5 +61,12 @@ sysctl debug.phx_dvfs_status                 # 当前频率档位与电源配置
 |---|---|
 | `sudo sysctl debug.phx_dvfs_auto=0` | 关闭自适应频率档位（只保留简单提频） |
 | `sudo sysctl debug.phx_wb_fence=0` | 改用旧的基于显存的 GPU fence，而非低开销 fence |
+
+可选的进程级 Metal 调试环境变量：
+
+| 环境变量 | 作用 |
+|---|---|
+| `NVMTL_COMPUTE_WRITE_ALL=1` | 强制将所有计算着色器缓冲绑定标记为可写（排错回退） |
+| `NVMTL_COMPUTE_WAVE_SIZE=32` | 按需启用 Wave32 计算子组大小（自动附加 `RADV_PERFTEST=cswave32`） |
 
 提交问题时请附上日志、`ioreg` 输出、你的 `boot-args` 以及复现步骤。

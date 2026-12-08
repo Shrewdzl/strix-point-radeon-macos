@@ -1126,7 +1126,20 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
 // before it gets there: a library over the cap falls through to the out-of-process path below, where a
 // crash costs a failed translation instead of the app.
 #define NVMTL_AIR_MAX_BYTES (64u * 1024u * 1024u)
+static NSString *nvmtl_air_in_memory_unlocked(NSData *air);
+static pthread_mutex_t gAirLLVMLock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *nvmtl_air_in_memory(NSData *air) {
+    BOOL waitedLock = pthread_mutex_trylock(&gAirLLVMLock) != 0;
+    if (waitedLock) pthread_mutex_lock(&gAirLLVMLock);
+    nvlog("library: reader enter %lu bytes thread %p%s", (unsigned long)air.length, (void *)pthread_self(),
+          waitedLock ? " (waited)" : "");
+    NSString *irResult = nvmtl_air_in_memory_unlocked(air);
+    nvlog("library: reader leave %lu bytes thread %p %s", (unsigned long)air.length, (void *)pthread_self(),
+          irResult ? "ok" : "no text");
+    pthread_mutex_unlock(&gAirLLVMLock);
+    return irResult;
+}
+static NSString *nvmtl_air_in_memory_unlocked(NSData *air) {
     if (!nvmtl_bitcode_reader_ready()) return nil;
     if (air.length < 4 || air.length > NVMTL_AIR_MAX_BYTES) {
         nvlog("library: bitcode blob is %lu bytes - outside [4, %u], not read in process",
@@ -2350,14 +2363,41 @@ static dispatch_queue_t nvmtl_fcwarm_queue(void) {
     dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.fc-warm", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0)); });
     return q;
 }
-static dispatch_semaphore_t nvmtl_fcwarm_slots(void) {
-    // two at a time: each translation of an uber-shader holds a few hundred MB, and WindowServer keeps the other cores
-    static dispatch_semaphore_t s; static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = dispatch_semaphore_create(2); });
-    return s;
+#define NVMTL_FCWARM_WORKERS 2u
+static NSMutableArray<NSString *> *gFcWarmPending;
+static NSMutableDictionary<NSString *, dispatch_block_t> *gFcWarmJob;
+static unsigned gFcWarmWorkers;
+static void nvmtl_fcwarm_drain(void) {
+    for (;;) {
+        os_unfair_lock_lock(&gFcWarmLock);
+        NSString *cachePath = gFcWarmPending.firstObject;
+        dispatch_block_t jobBlock = cachePath ? gFcWarmJob[cachePath] : nil;
+        if (cachePath) {
+            [gFcWarmPending removeObjectAtIndex:0];
+            [gFcWarmJob removeObjectForKey:cachePath];
+        } else {
+            gFcWarmWorkers--;
+        }
+        os_unfair_lock_unlock(&gFcWarmLock);
+        if (!cachePath) return;
+        @autoreleasepool {
+            if (jobBlock) jobBlock();
+        }
+    }
 }
-// First variant of this AIR text in this process: translate every recorded sibling whose cache file is missing. The
-// caller's own set (mine) is left to the caller, which translates it at once instead of queueing behind the others.
+static void nvmtl_fcwarm_enqueue_locked(NSString *cachePath, dispatch_group_t groupObj, dispatch_block_t jobBlock) {
+    if (!gFcWarmPending) {
+        gFcWarmPending = [NSMutableArray array];
+        gFcWarmJob = [NSMutableDictionary dictionary];
+    }
+    dispatch_group_enter(groupObj);
+    [gFcWarmPending addObject:cachePath];
+    gFcWarmJob[cachePath] = [jobBlock copy];
+    if (gFcWarmWorkers < NVMTL_FCWARM_WORKERS) {
+        gFcWarmWorkers++;
+        dispatch_async(nvmtl_fcwarm_queue(), ^{ nvmtl_fcwarm_drain(); });
+    }
+}
 static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) {
     NSString *file = nvmtl_fcwarm_records_path();
     if (!file || !ad || !nvmtl_fcwarm_on()) return;
@@ -2382,39 +2422,51 @@ static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) 
         if (!path || [path isEqualToString:mine] || [[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
         NSString *stage = nil; NSMutableData *packed = nil; size_t n = 0;
         if (!nvmtl_fcwarm_unpack(key, &stage, &packed, &n)) continue;
-        dispatch_group_t g = dispatch_group_create();
+        dispatch_group_t groupObj = dispatch_group_create();
+        dispatch_block_t jobBlock = ^{
+            const uint32_t *idxPtr = packed.bytes;
+            const uint32_t *sizePtr = idxPtr + n;
+            const uint8_t *const *payPtr = (const uint8_t *const *)(sizePtr + n);
+            NSString *errMsg = nil;
+            NSData *spvData = [[NSFileManager defaultManager] fileExistsAtPath:path] ? nil
+                            : nvmtl_translate_with_fc(ll, stage, idxPtr, sizePtr, payPtr, n, &errMsg);
+            if (spvData && nvmtl_is_spirv(spvData) && nvmtl_cache_write(path, spvData) == 0) gFcStored++;
+            else if (!spvData && errMsg) nvlog("fc warm-up: a recorded set no longer translates: %s", errMsg.UTF8String);
+            os_unfair_lock_lock(&gFcWarmLock);
+            if (gFcWarmInFlight[path] == groupObj) [gFcWarmInFlight removeObjectForKey:path];
+            os_unfair_lock_unlock(&gFcWarmLock);
+            dispatch_group_leave(groupObj);
+        };
         os_unfair_lock_lock(&gFcWarmLock);
         const BOOL taken = gFcWarmInFlight[path] != nil;
-        if (!taken) gFcWarmInFlight[path] = g;
+        if (!taken) {
+            gFcWarmInFlight[path] = groupObj;
+            nvmtl_fcwarm_enqueue_locked(path, groupObj, jobBlock);
+        }
         os_unfair_lock_unlock(&gFcWarmLock);
         if (taken) continue;
         queued++;
-        dispatch_group_async(g, nvmtl_fcwarm_queue(), ^{
-            dispatch_semaphore_wait(nvmtl_fcwarm_slots(), DISPATCH_TIME_FOREVER);
-            const uint32_t *idx = packed.bytes, *sz = idx + n;
-            const uint8_t *const *pay = (const uint8_t *const *)(sz + n);
-            NSString *e = nil;
-            NSData *spv = [[NSFileManager defaultManager] fileExistsAtPath:path] ? nil
-                        : nvmtl_translate_with_fc(ll, stage, idx, sz, pay, n, &e);
-            // written here, not on the cache-io queue, so the file is there when the group finishes
-            if (spv && nvmtl_is_spirv(spv) && nvmtl_cache_write(path, spv) == 0) gFcStored++;   // same framed format the reader proves
-            else if (!spv && e) nvlog("fc warm-up: a recorded set no longer translates: %s", e.UTF8String);
-            dispatch_semaphore_signal(nvmtl_fcwarm_slots());
-            os_unfair_lock_lock(&gFcWarmLock);
-            [gFcWarmInFlight removeObjectForKey:path];
-            os_unfair_lock_unlock(&gFcWarmLock);
-        });
     }
     if (queued) nvlog("fc warm-up: %u recorded variant(s) of this function translating in the background", queued);
 }
-// A miss whose file a background translation is writing waits for it rather than translating again.
 static BOOL nvmtl_fcwarm_join(NSString *path) {
     if (!path || !nvmtl_fcwarm_on()) return NO;
     os_unfair_lock_lock(&gFcWarmLock);
-    dispatch_group_t g = gFcWarmInFlight[path];
+    dispatch_group_t groupObj = gFcWarmInFlight[path];
+    const BOOL isWaiting = groupObj && gFcWarmJob[path] != nil;
+    if (isWaiting) {
+        [gFcWarmPending removeObject:path];
+        [gFcWarmJob removeObjectForKey:path];
+        [gFcWarmInFlight removeObjectForKey:path];
+    }
     os_unfair_lock_unlock(&gFcWarmLock);
-    if (!g) return NO;
-    const long timedOut = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_SEC * NSEC_PER_SEC));
+    if (!groupObj) return NO;
+    if (isWaiting) {
+        dispatch_group_leave(groupObj);
+        nvlog("fc warm-up: TOOK BACK a set nobody had started; translating it here");
+        return NO;
+    }
+    const long timedOut = dispatch_group_wait(groupObj, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_SEC * NSEC_PER_SEC));
     nvlog("fc warm-up: JOINED the background translation%s", timedOut ? " - it did not finish in time, translating here" : "");
     return !timedOut;
 }

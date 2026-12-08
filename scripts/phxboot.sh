@@ -8,10 +8,104 @@ OFF_FLAG="${GPU_HOME}/phxboot-off"
 ALLOW_FILE="${PHXBOOT_ALLOW:-/Library/GPUBundles/nvmtl-allow.txt}"
 DIAG_DIR="${PHXBOOT_DR:-/Library/Logs/DiagnosticReports}"
 FAST_BIN="${PHXBOOT_FAST_BIN:-${GPU_HOME}/phxctl/phxwake_fast}"
+PHXGPU_DIR="${PHXBOOT_PHXGPU_DIR:-/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU}"
+PHXGPU_BACKUP_DIR="${PHXBOOT_PHXGPU_BACKUP_DIR:-${GPU_HOME}/phxgpu_backup}"
+PHXGPU_BACKUP_TGZ="${PHXGPU_BACKUP_DIR}/PhxGPU.tgz"
+PHXGPU_GPUBUNDLES_DIR="${PHXBOOT_GPUBUNDLES_DIR:-/Library/GPUBundles}"
+PHXGPU_RESTORED=0
 export PATH="${PHXBOOT_PATH_PREFIX:+${PHXBOOT_PATH_PREFIX}:}/usr/sbin:/sbin:/usr/bin:/bin:/usr/local/bin"
 exec >>"${LOG_FILE}" 2>&1
 renice -n -20 $$ >/dev/null 2>&1 || true
 echo "== $(date '+%F %T') phxboot"
+
+phxgpu_is_healthy() {
+    [ -s "${PHXGPU_DIR}/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" ] \
+        && [ -s "${PHXGPU_DIR}/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib" ] \
+        && [ -s "${PHXGPU_DIR}/nvmtl/libvulkan_radeon.dylib" ] \
+        && [ -s "${PHXGPU_DIR}/nvmtl/radeon_icd.json" ]
+}
+
+phxgpu_backup_has_required() {
+    local archive_path="$1"
+    local archive_listing=""
+    [ -s "${archive_path}" ] || return 1
+    archive_listing=$(tar -tzf "${archive_path}" 2>/dev/null) || return 1
+    printf '%s\n' "${archive_listing}" | grep -Eq '^(./)?PhxGPU/NVMTLDriver\.bundle/Contents/MacOS/NVMTLDriver$' \
+        && printf '%s\n' "${archive_listing}" | grep -Eq '^(./)?PhxGPU/NVMTLDriver\.bundle/Contents/MacOS/libnvmtl_translate\.dylib$' \
+        && printf '%s\n' "${archive_listing}" | grep -Eq '^(./)?PhxGPU/nvmtl/libvulkan_radeon\.dylib$' \
+        && printf '%s\n' "${archive_listing}" | grep -Eq '^(./)?PhxGPU/nvmtl/radeon_icd\.json$'
+}
+
+phxgpu_ensure_symlinks() {
+    mkdir -p "${PHXGPU_GPUBUNDLES_DIR}" 2>/dev/null || return 0
+    local entry_name=""
+    for entry_name in NVMTLDriver.bundle nvmtl; do
+        if [ ! -e "${PHXGPU_GPUBUNDLES_DIR}/${entry_name}" ] && [ ! -L "${PHXGPU_GPUBUNDLES_DIR}/${entry_name}" ]; then
+            ln -s "${PHXGPU_DIR}/${entry_name}" "${PHXGPU_GPUBUNDLES_DIR}/${entry_name}" 2>/dev/null || true
+        fi
+    done
+}
+
+phxgpu_restore_if_missing() {
+    if phxgpu_is_healthy; then
+        phxgpu_ensure_symlinks
+        return 0
+    fi
+    if [ ! -f "${PHXGPU_BACKUP_TGZ}" ]; then
+        echo "WARN: PhxGPU missing critical files and no backup archive at ${PHXGPU_BACKUP_TGZ}"
+        return 1
+    fi
+    if ! phxgpu_backup_has_required "${PHXGPU_BACKUP_TGZ}"; then
+        echo "ERROR: PhxGPU backup archive ${PHXGPU_BACKUP_TGZ} failed integrity check; skipping restore"
+        return 1
+    fi
+    local parent_dir="${PHXGPU_DIR%/*}"
+    mkdir -p "${parent_dir}" 2>/dev/null || return 1
+    if tar -C "${parent_dir}" -xzf "${PHXGPU_BACKUP_TGZ}" && phxgpu_is_healthy; then
+        if [ "$(id -u)" -eq 0 ] && [ "${PHXBOOT_SKIP_CHOWN:-0}" != "1" ]; then
+            chown -R root:wheel "${PHXGPU_DIR}" 2>/dev/null || true
+        fi
+        phxgpu_ensure_symlinks
+        PHXGPU_RESTORED=1
+        echo "PhxGPU was missing (macOS OTA?): restored from ${PHXGPU_BACKUP_TGZ}"
+        return 0
+    fi
+    echo "ERROR: PhxGPU restore from ${PHXGPU_BACKUP_TGZ} did not produce healthy files"
+    return 1
+}
+
+phxgpu_refresh_backup() {
+    phxgpu_is_healthy || return 0
+    local need_refresh=0
+    if [ ! -s "${PHXGPU_BACKUP_TGZ}" ]; then
+        need_refresh=1
+    elif [ -n "$(find "${PHXGPU_DIR}" -newer "${PHXGPU_BACKUP_TGZ}" -not -path '*/aircache*' -not -path '*/spvcache*' -print -quit 2>/dev/null)" ]; then
+        need_refresh=1
+    fi
+    if [ "${need_refresh}" -eq 0 ]; then
+        return 0
+    fi
+    mkdir -p "${PHXGPU_BACKUP_DIR}" 2>/dev/null || return 1
+    local parent_dir="${PHXGPU_DIR%/*}"
+    local base_name="${PHXGPU_DIR##*/}"
+    local tmp_archive="${PHXGPU_BACKUP_TGZ}.new.$$"
+    if tar -C "${parent_dir}" --exclude aircache --exclude spvcache -czf "${tmp_archive}" "${base_name}" \
+        && phxgpu_backup_has_required "${tmp_archive}" \
+        && mv -f "${tmp_archive}" "${PHXGPU_BACKUP_TGZ}"; then
+        echo "PhxGPU backup refreshed: ${PHXGPU_BACKUP_TGZ}"
+        return 0
+    fi
+    echo "WARN: failed to refresh PhxGPU backup at ${PHXGPU_BACKUP_TGZ}"
+    return 1
+}
+
+phxgpu_restore_if_missing || true
+if [ "${PHXBOOT_OTA_TEST_MODE:-}" = "restore" ]; then
+    exit 0
+elif [ "${PHXBOOT_OTA_TEST_MODE:-}" = "refresh" ]; then
+    phxgpu_refresh_backup
+    exit $?
+fi
 
 PHXGCG_BASE_LINES=0
 if [ -f "${GPU_HOME}/phxgcg.log" ]; then
@@ -81,6 +175,14 @@ all_apps() {
 }
 
 m2_fail() {
+    if [ "${PHXGPU_RESTORED}" = "1" ]; then
+        echo "M2 failed ($1) right after PhxGPU restore: keeping M2 and rebooting once"
+        rm -f "${MARK_FILE}"
+        [ -e "${GPU_HOME}/phxboot-m2" ] && nvram phxfb-boot=1 && nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb-boot
+        sync
+        ${PHX_REBOOT:-shutdown -r now}
+        exit 0
+    fi
     if [ "$(radv_state)" = "tried" ]; then
         echo "M2 failed ($1) on new RADV: restoring previous RADV and rebooting"
         radv_back
@@ -468,6 +570,7 @@ start_vcn_at_boot
 rm -f "${MARK_FILE}"
 sync
 echo "done $(date '+%T')"
+phxgpu_refresh_backup || true
 
 run_vcn_settle_after_boot() {
     local settle_self_pid=""

@@ -20,6 +20,7 @@ Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.co
 
 ## 3. Shader Translator (`libnvmtl_translate.dylib`, external runtime component)
 
+- **Version in Prebuilt Release**: NullMoth v3.2
 - **License**: GNU Lesser General Public License v3.0 or later — [`licenses/LGPL-3.0-or-later.txt`](licenses/LGPL-3.0-or-later.txt) (incorporating [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt))
 - **Origin**: Based on `metal2vulkan` by Anees Iqbal (<https://github.com/steelbrain/metal2vulkan>), modified by NullMoth Systems under LGPL-3.0-or-later (<https://github.com/nullmoth/nvidia-macos-driver>, `translator/` directory).
 - **Replacement**: `NVMTLDriver` loads `libnvmtl_translate.dylib` dynamically via `dlopen` using its exported C interface, allowing users to rebuild and substitute their own copy.

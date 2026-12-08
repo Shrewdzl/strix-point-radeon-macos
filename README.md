@@ -29,17 +29,27 @@ Reference laptop: MECHREVO XingYao 14 (Ryzen AI 9 H 365, Radeon 880M, 2880×1800
 | Feature | Status | Notes |
 |---|---|---|
 | Metal acceleration and GPU-composited desktop | ✅ | 120 Hz desktop; Dock animation runs at about 114–117 fps on the reference panel |
-| Hardware video decode (H.264, HEVC, VP9, AV1) | ✅ | 8-bit and 10-bit, HDR10; works in Safari, Chrome, QuickTime and sandboxed apps through VideoToolbox |
+| Hardware video decode (H.264, HEVC, VP9, AV1) | ✅ | 8-bit and 10-bit, HDR10, full-range/video-range & B-frame decode-order output; works in Safari, Chrome (including x.com), QuickTime and sandboxed apps through VideoToolbox |
 | Hardware video encode (H.264, HEVC, AV1) | ✅ | H.264 up to 4K; HEVC and AV1 8/10-bit up to 8K; usable from VideoToolbox and FFmpeg |
 | Hibernation (S4) wake | ✅ | GPU and video engine are rebuilt in about 1 second after wake |
 | Adaptive GPU/CPU clocks | ✅ | Clocks follow load (idle, light UI, heavy compositing, sustained 3D) and drop back to idle within about 1 second |
 | CPU stuck at 2.0 GHz after boot or wake | ✅ Fixed | CPPC requests are re-applied on cold boot and S4 wake |
 | External HDMI 2.0 (up to 4K60 / 1440p120, hot-plug) | ✅ / ⚠️ | Verified on the reference laptop's HDMI port. **Off by default**; other boards may need a port mapping, see [Porting](docs/PORTING.md#external-hdmi) |
+| macOS OTA recovery for `PhxGPU` | ✅ | `phxboot.sh` automatically backs up and restores `/System/Library/.../PhxGPU` if a macOS update clears it |
 | UMA sizes other than 4 GiB (512 MiB – 8 GiB+) | ⚠️ | Supported in code, not yet tested on hardware |
 | Other internal panels, backlight types, Mini PCs without a panel | ⚠️ | Auto-detection is implemented but untested outside the reference laptop |
 | HDMI audio, HDMI 2.1 FRL, USB-C DisplayPort Alt Mode, Dolby Vision | ❌ | Not implemented |
 
 Reports from other Strix Point laptops and Mini PCs are very welcome.
+
+## What's New in `v1.1-preview`
+
+- **Chrome / x.com hardware decode fix**: `StrixVCNDecoder` now uses decode-order frame capture for H.264/HEVC B-frame streams and LUT-based full-range / video-range conversion, resolving video loading stalls and Chrome GPU surface crashes.
+- **Dual-worker shader precompilation & immediate reclaim**: `NVMTLDriver` replaces unbounded dispatch jobs with a 2-worker precompilation queue, immediate main-thread reclaim for pending variants, and an LLVM AIR serialization lock.
+- **`gpuCoreCount` & descriptor array fixes**: Accurately reports compute unit counts (12 CU on Radeon 880M, 16 CU on Radeon 890M), expands the dirty-slot bitmap to cover all 321 bindings, and decodes SPIR-V `OpTypeArray` descriptor arrays.
+- **Shader translator upgraded to v3.2**: Ships NullMoth `libnvmtl_translate.dylib` v3.2 (LGPL-3.0-or-later) alongside compute read-only buffer tracking, render-pass `LOAD` protection, and opt-in Wave32 (`cswave32`) interlock.
+- **Automatic recovery after macOS OTA updates**: `phxboot.sh` maintains a verified `PhxGPU.tgz` archive and automatically restores `PhxGPU` and `/Library/GPUBundles` symlinks on boot if macOS clears them.
+- **Out-of-the-box installer**: Run `sudo ./install.sh` directly with zero arguments (or double-click `Install-GPU-Driver.command`), check health in one line with `./install.sh status`, and roll back anytime with `sudo ./install.sh rollback`.
 
 ## Requirements
 
@@ -52,20 +62,16 @@ Reports from other Strix Point laptops and Mini PCs are very welcome.
 
 ## Quick Start (prebuilt release)
 
-1. Download `strix-point-radeon-macos-<version>.tar.gz` and its `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases).
+1. Download `strix-point-radeon-macos-v1.1-preview.tar.gz` and its `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases).
 2. Add `kexts/PhxBringup.kext` from the package to your OpenCore EFI, apply the settings above, and reboot.
-3. Install the rest of the stack:
+3. Extract and install in two commands (or double-click `Install-GPU-Driver.command` inside the extracted folder):
 
    ```bash
-   shasum -a 256 -c strix-point-radeon-macos-v1.0-preview.tar.gz.sha256
-   tar -xzf strix-point-radeon-macos-v1.0-preview.tar.gz
-   cd strix-point-radeon-macos-release-pkg
-   ./install.sh status
-   sudo ./install.sh install --pkg-root . --dry-run
-   sudo ./install.sh install --pkg-root .
+   tar -xzf strix-point-radeon-macos-v1.1-preview.tar.gz
+   cd strix-point-radeon-macos-v1.1-preview && sudo ./install.sh
    ```
 
-4. Reboot.
+4. Reboot. After reboot, run `./install.sh status` to verify Driver / Metal / VCN status in one line, or `sudo ./install.sh rollback` to revert.
 
 Full instructions, optional features (HDMI) and uninstalling: **[docs/INSTALL.md](docs/INSTALL.md)**.
 

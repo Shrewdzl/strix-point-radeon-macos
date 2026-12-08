@@ -5,13 +5,17 @@
 #include <VideoToolbox/VideoToolbox.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <immintrin.h>
+#include <math.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 // ============================================================================
@@ -137,6 +141,8 @@ extern int avcodec_get_hw_frames_parameters(void *avctx, AVBufferRef *device_ref
 extern int av_hwframe_ctx_init(AVBufferRef *ref);
 extern int av_get_pix_fmt(const char *name);
 extern void av_log_set_level(int level);
+extern void *av_frame_clone(const void *src);
+extern int avcodec_default_get_buffer2(void *avctx, void *frame, int flags);
 
 #define AV_NOPTS_VAL ((int64_t)0x8000000000000000ULL)
 #define STRIX_AVERROR_EXTERNAL (-(int)((uint32_t)'E' | ((uint32_t)'X' << 8) | ((uint32_t)'T' << 16) | ((uint32_t)' ' << 24)))
@@ -148,6 +154,56 @@ extern void av_log_set_level(int level);
 #define STRIX_VKCAP_VP9   (1u << 4)
 #define STRIX_RING_SIZE 24
 #define MAX_PENDING_FRAMES 128
+#define STRIX_AVCTX_GET_BUFFER2_OFF 0x198
+#define STRIX_CAPTURE_MAX 8
+#define STRIX_HELD_MAX 32
+#define STRIX_TP_HOLD_CAP 17
+#define STRIX_LEGACY_WINDOW 32
+#define STRIX_STALL_MS 500
+#define STRIX_REQ_FMT_MAX 8
+#define STRIX_FOURCC_X420 ((OSType)0x78343230)
+#define STRIX_FOURCC_XF20 ((OSType)0x78663230)
+
+enum {
+    STRIX_STAT_DIRECT_SESSIONS = 0,
+    STRIX_STAT_LEGACY_SESSIONS,
+    STRIX_STAT_DIRECT_EMITS,
+    STRIX_STAT_TP_EMITS,
+    STRIX_STAT_NOPIC_DROPS,
+    STRIX_STAT_WINDOW_DROPS,
+    STRIX_STAT_TIMEOUT_DROPS,
+    STRIX_STAT_TIMEOUT_EMITS,
+    STRIX_STAT_TP_FORCED_EMITS,
+    STRIX_STAT_RANGE_CONV_FRAMES,
+    STRIX_STAT_RANGE_CONV_NS,
+    STRIX_STAT_REQ_FMT_MATCH,
+    STRIX_STAT_REQ_FMT_CONVERT,
+    STRIX_STAT_REQ_FMT_UNSUPPORTED,
+    STRIX_STAT_CAPTURE_EXTRA,
+    STRIX_STAT_FIELD_DEFER,
+    STRIX_STAT_XFER_FAIL,
+    STRIX_STAT_COUNT
+};
+
+static _Atomic uint64_t g_strix_stats[STRIX_STAT_COUNT];
+
+static inline void strix_stat_add(int stat_idx, uint64_t amount) {
+    atomic_fetch_add_explicit(&g_strix_stats[stat_idx], amount, memory_order_relaxed);
+}
+
+static inline uint64_t strix_now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+__attribute__((visibility("default")))
+int StrixVCN_CopyStats(uint64_t *out_values, int max_count) {
+    if (out_values) {
+        for (int stat_idx = 0; stat_idx < max_count && stat_idx < STRIX_STAT_COUNT; stat_idx++) {
+            out_values[stat_idx] = atomic_load_explicit(&g_strix_stats[stat_idx], memory_order_relaxed);
+        }
+    }
+    return STRIX_STAT_COUNT;
+}
 
 typedef void *(*StrixVkGetInstanceProcAddrFn)(void *instance, const char *name);
 typedef struct {
@@ -457,6 +513,14 @@ typedef struct {
 } PendingFrame;
 
 typedef struct {
+    int in_use;
+    VTDecodeFrameRef frameRef;
+    CVPixelBufferRef pixel_buffer;
+    int64_t pts_key;
+    uint64_t seq;
+} HeldFrame;
+
+typedef struct {
     pthread_mutex_t mutex;
     CMVideoCodecType codec_type; // 'avc1', 'hvc1', 'hev1'
     VTDecoderSessionRef session;
@@ -503,7 +567,220 @@ typedef struct {
     Boolean first_frame_seen;
     int nal_length_size;
     PendingFrame pending[MAX_PENDING_FRAMES];
+
+    _Atomic int refcount;
+    Boolean dead;
+    Boolean direct_mode;
+    Boolean field_defer;
+    int capture_count;
+    uint8_t *capture_frames[STRIX_CAPTURE_MAX];
+    Boolean open_valid;
+    uint8_t *open_frame;
+    VTDecodeFrameRef open_ref;
+    int open_dnd;
+    int64_t open_pts;
+    uint64_t open_seq;
+    HeldFrame held[STRIX_HELD_MAX];
+    Boolean out_seen;
+    int64_t out_max_pts;
+    Boolean req_fmt_loaded;
+    int req_fmt_count;
+    OSType req_fmts[STRIX_REQ_FMT_MAX];
+    int lut_key;
+    uint16_t lut_luma[1024];
+    uint16_t lut_chroma[1024];
+    uint64_t last_activity_ns;
+    VTDecodeInfoFlags last_base_info;
+    dispatch_source_t watchdog;
+    Boolean watchdog_armed;
 } StrixDecoderCtx;
+
+static void *g_active_capture = NULL;
+
+static void strix_capture_append(StrixDecoderCtx *ctx, void *frame) {
+    uint8_t *clone = (uint8_t *)av_frame_clone(frame);
+    if (!clone) return;
+    if (ctx->capture_count < STRIX_CAPTURE_MAX) {
+        ctx->capture_frames[ctx->capture_count++] = clone;
+        return;
+    }
+    strix_stat_add(STRIX_STAT_CAPTURE_EXTRA, 1);
+    if (ctx->codec_type == kCMVideoCodecType_H264) {
+        av_frame_free((void **)&ctx->capture_frames[STRIX_CAPTURE_MAX - 1]);
+        ctx->capture_frames[STRIX_CAPTURE_MAX - 1] = clone;
+    } else {
+        av_frame_free((void **)&clone);
+    }
+}
+
+static int strix_capture_get_buffer2(void *avctx, void *frame, int flags) {
+    int rc = avcodec_default_get_buffer2(avctx, frame, flags);
+    if (rc >= 0 && g_active_capture) {
+        strix_capture_append((StrixDecoderCtx *)g_active_capture, frame);
+    }
+    return rc;
+}
+
+static void strix_capture_clear(StrixDecoderCtx *ctx) {
+    for (int cap_idx = 0; cap_idx < STRIX_CAPTURE_MAX; cap_idx++) {
+        if (ctx->capture_frames[cap_idx]) {
+            av_frame_free((void **)&ctx->capture_frames[cap_idx]);
+        }
+    }
+    ctx->capture_count = 0;
+}
+
+static uint8_t *strix_capture_take_current(StrixDecoderCtx *ctx) {
+    if (ctx->capture_count <= 0) {
+        ctx->capture_count = 0;
+        return NULL;
+    }
+    int pick_idx = (ctx->codec_type == kCMVideoCodecType_H264) ? ctx->capture_count - 1 : 0;
+    uint8_t *chosen = ctx->capture_frames[pick_idx];
+    ctx->capture_frames[pick_idx] = NULL;
+    if (ctx->capture_count > 1) {
+        strix_stat_add(STRIX_STAT_CAPTURE_EXTRA, (uint64_t)(ctx->capture_count - 1));
+    }
+    strix_capture_clear(ctx);
+    return chosen;
+}
+
+static int strix_held_count(const StrixDecoderCtx *ctx) {
+    int count = 0;
+    for (int held_idx = 0; held_idx < STRIX_HELD_MAX; held_idx++) {
+        if (ctx->held[held_idx].in_use) count++;
+    }
+    return count;
+}
+
+static int strix_held_min_index(const StrixDecoderCtx *ctx) {
+    int best = -1;
+    for (int held_idx = 0; held_idx < STRIX_HELD_MAX; held_idx++) {
+        const HeldFrame *entry = &ctx->held[held_idx];
+        if (!entry->in_use) continue;
+        if (best < 0 || entry->pts_key < ctx->held[best].pts_key ||
+            (entry->pts_key == ctx->held[best].pts_key && entry->seq < ctx->held[best].seq)) {
+            best = held_idx;
+        }
+    }
+    return best;
+}
+
+static void strix_held_emit_index(StrixDecoderCtx *ctx, int held_idx, VTDecodeInfoFlags base_info) {
+    HeldFrame *entry = &ctx->held[held_idx];
+    VTDecodeFrameRef fref = entry->frameRef;
+    CVPixelBufferRef pixel_buffer = entry->pixel_buffer;
+    entry->in_use = 0;
+    entry->frameRef = NULL;
+    entry->pixel_buffer = NULL;
+    if (ctx->session && fref) {
+        if (pixel_buffer) {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, fref, noErr, base_info, pixel_buffer);
+        } else {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, fref, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+        }
+    }
+    if (pixel_buffer) CFRelease(pixel_buffer);
+    strix_stat_add(STRIX_STAT_TP_EMITS, 1);
+}
+
+static void strix_held_emit_upto(StrixDecoderCtx *ctx, int64_t limit_pts, VTDecodeInfoFlags base_info) {
+    while (1) {
+        int min_idx = strix_held_min_index(ctx);
+        if (min_idx < 0 || ctx->held[min_idx].pts_key > limit_pts) break;
+        strix_held_emit_index(ctx, min_idx, base_info);
+    }
+}
+
+static void strix_held_emit_all(StrixDecoderCtx *ctx, VTDecodeInfoFlags base_info) {
+    while (1) {
+        int min_idx = strix_held_min_index(ctx);
+        if (min_idx < 0) break;
+        strix_held_emit_index(ctx, min_idx, base_info);
+    }
+}
+
+static void strix_held_fail_all(StrixDecoderCtx *ctx, OSStatus err, VTDecodeInfoFlags base_info) {
+    for (int held_idx = 0; held_idx < STRIX_HELD_MAX; held_idx++) {
+        HeldFrame *entry = &ctx->held[held_idx];
+        if (!entry->in_use) continue;
+        VTDecodeFrameRef fref = entry->frameRef;
+        CVPixelBufferRef pixel_buffer = entry->pixel_buffer;
+        entry->in_use = 0;
+        entry->frameRef = NULL;
+        entry->pixel_buffer = NULL;
+        if (pixel_buffer) CFRelease(pixel_buffer);
+        if (ctx->session && fref) {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, fref, err, kVTDecodeInfo_FrameDropped | base_info, NULL);
+        }
+    }
+}
+
+static void strix_held_insert(StrixDecoderCtx *ctx, VTDecodeFrameRef fref, CVPixelBufferRef pixel_buffer,
+                              int64_t pts_key, uint64_t seq, VTDecodeInfoFlags base_info) {
+    int free_idx = -1;
+    for (int held_idx = 0; held_idx < STRIX_HELD_MAX; held_idx++) {
+        if (!ctx->held[held_idx].in_use) {
+            free_idx = held_idx;
+            break;
+        }
+    }
+    if (free_idx < 0) {
+        free_idx = strix_held_min_index(ctx);
+        strix_held_emit_index(ctx, free_idx, base_info);
+        strix_stat_add(STRIX_STAT_TP_FORCED_EMITS, 1);
+    }
+    HeldFrame *entry = &ctx->held[free_idx];
+    entry->in_use = 1;
+    entry->frameRef = fref;
+    entry->pixel_buffer = pixel_buffer;
+    entry->pts_key = pts_key;
+    entry->seq = seq;
+}
+
+static void strix_open_discard(StrixDecoderCtx *ctx, OSStatus err, VTDecodeInfoFlags base_info) {
+    if (!ctx->open_valid) return;
+    VTDecodeFrameRef fref = ctx->open_ref;
+    if (ctx->open_frame) av_frame_free((void **)&ctx->open_frame);
+    ctx->open_valid = false;
+    ctx->open_ref = NULL;
+    if (ctx->session && fref) {
+        VTDecoderSessionEmitDecodedFrame(ctx->session, fref, err, kVTDecodeInfo_FrameDropped | base_info, NULL);
+    }
+}
+
+typedef CFDictionaryRef (*StrixGetDestAttrsFn)(VTDecoderSessionRef session);
+
+static void strix_append_requested_format(StrixDecoderCtx *ctx, CFTypeRef fmt_val) {
+    if (!fmt_val || CFGetTypeID(fmt_val) != CFNumberGetTypeID() || ctx->req_fmt_count >= STRIX_REQ_FMT_MAX) return;
+    int64_t fmt_num = 0;
+    if (CFNumberGetValue((CFNumberRef)fmt_val, kCFNumberSInt64Type, &fmt_num)) {
+        ctx->req_fmts[ctx->req_fmt_count++] = (OSType)(uint32_t)fmt_num;
+    }
+}
+
+static void strix_load_requested_formats(StrixDecoderCtx *ctx) {
+    static StrixGetDestAttrsFn get_dest_fn = NULL;
+    static dispatch_once_t get_dest_once;
+    dispatch_once(&get_dest_once, ^{
+        get_dest_fn = (StrixGetDestAttrsFn)dlsym(RTLD_DEFAULT, "VTDecoderSessionGetDestinationPixelBufferAttributes");
+    });
+    ctx->req_fmt_loaded = true;
+    ctx->req_fmt_count = 0;
+    if (!get_dest_fn || !ctx->session) return;
+    CFDictionaryRef dest_attrs = get_dest_fn(ctx->session);
+    if (!dest_attrs || CFGetTypeID(dest_attrs) != CFDictionaryGetTypeID()) return;
+    CFTypeRef fmt_val = CFDictionaryGetValue(dest_attrs, kCVPixelBufferPixelFormatTypeKey);
+    if (!fmt_val) return;
+    if (CFGetTypeID(fmt_val) == CFArrayGetTypeID()) {
+        CFIndex fmt_total = CFArrayGetCount((CFArrayRef)fmt_val);
+        for (CFIndex fmt_idx = 0; fmt_idx < fmt_total; fmt_idx++) {
+            strix_append_requested_format(ctx, CFArrayGetValueAtIndex((CFArrayRef)fmt_val, fmt_idx));
+        }
+    } else {
+        strix_append_requested_format(ctx, fmt_val);
+    }
+}
 
 static void add_int32_to_dict(CFMutableDictionaryRef dict, CFStringRef key, int32_t val) {
     CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &val);
@@ -583,6 +860,124 @@ static inline OSType select_preferred_pool_format(Boolean is_10bit, Boolean full
                           : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     }
     return is_10bit ? kStrixPixelFormat_ARGB2101010 : kCVPixelFormatType_32BGRA;
+}
+
+static Boolean strix_is_supported_out_fmt(OSType fmt) {
+    return fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+           fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+           fmt == STRIX_FOURCC_X420 ||
+           fmt == STRIX_FOURCC_XF20 ||
+           fmt == kCVPixelFormatType_32BGRA ||
+           fmt == kStrixPixelFormat_ARGB2101010;
+}
+
+static OSType strix_choose_output_format(StrixDecoderCtx *ctx, Boolean frame_10bit) {
+    OSType natural = select_preferred_pool_format(frame_10bit, ctx->full_range);
+    if (!g_in_process_client) return natural;
+    if (!ctx->req_fmt_loaded) strix_load_requested_formats(ctx);
+    if (ctx->req_fmt_count <= 0) return natural;
+    for (int req_idx = 0; req_idx < ctx->req_fmt_count; req_idx++) {
+        if (ctx->req_fmts[req_idx] == natural) {
+            strix_stat_add(STRIX_STAT_REQ_FMT_MATCH, 1);
+            return natural;
+        }
+    }
+    for (int req_idx = 0; req_idx < ctx->req_fmt_count; req_idx++) {
+        if (strix_is_supported_out_fmt(ctx->req_fmts[req_idx])) {
+            strix_stat_add(STRIX_STAT_REQ_FMT_CONVERT, 1);
+            return ctx->req_fmts[req_idx];
+        }
+    }
+    strix_stat_add(STRIX_STAT_REQ_FMT_UNSUPPORTED, 1);
+    return natural;
+}
+
+static uint16_t strix_range_code(double value, int out_max) {
+    long rounded = lround(value);
+    if (rounded < 0) rounded = 0;
+    if (rounded > out_max) rounded = out_max;
+    return (uint16_t)rounded;
+}
+
+static void strix_build_range_luts(StrixDecoderCtx *ctx, int in_bits, int out_bits, Boolean in_full, Boolean out_full) {
+    int key = 0x100000 | in_bits | (out_bits << 8) | ((in_full ? 1 : 0) << 16) | ((out_full ? 1 : 0) << 17);
+    if (ctx->lut_key == key) return;
+    const int in_max = (1 << in_bits) - 1;
+    const int out_max = (1 << out_bits) - 1;
+    const double in_step = (double)(1 << (in_bits - 8));
+    const double out_step = (double)(1 << (out_bits - 8));
+    const double in_center = (double)(1 << (in_bits - 1));
+    const double out_center = (double)(1 << (out_bits - 1));
+    for (int code = 0; code <= in_max; code++) {
+        double luma_norm = in_full ? (double)code / (double)in_max
+                                   : ((double)code - 16.0 * in_step) / (219.0 * in_step);
+        double chroma_norm = in_full ? ((double)code - in_center) / (double)in_max
+                                     : ((double)code - 128.0 * in_step) / (224.0 * in_step);
+        double luma_out = out_full ? luma_norm * (double)out_max
+                                   : 16.0 * out_step + luma_norm * 219.0 * out_step;
+        double chroma_out = out_full ? out_center + chroma_norm * (double)out_max
+                                     : 128.0 * out_step + chroma_norm * 224.0 * out_step;
+        ctx->lut_luma[code] = strix_range_code(luma_out, out_max);
+        ctx->lut_chroma[code] = strix_range_code(chroma_out, out_max);
+    }
+    ctx->lut_key = key;
+}
+
+static inline uint16_t strix_read_code(const uint8_t *row_ptr, int col, int src_kind) {
+    switch (src_kind) {
+        case 1: return (uint16_t)(((const uint16_t *)row_ptr)[col] >> 6);
+        case 2: return (uint16_t)(((const uint16_t *)row_ptr)[col] & 0x3FFu);
+        default: return row_ptr[col];
+    }
+}
+
+static void strix_copy_with_range_lut(StrixDecoderCtx *ctx, uint8_t *frame, int src_fmt, int width, int height,
+                                      uint8_t *dst_y, size_t dst_bpr_y, uint8_t *dst_uv, size_t dst_bpr_uv,
+                                      Boolean dst_10bit, Boolean dst_full) {
+    const Boolean src_planar = (src_fmt == g_fmt_yuv420p || src_fmt == g_fmt_yuv420p10le);
+    const int src_kind = (src_fmt == g_fmt_p010le) ? 1 : (src_fmt == g_fmt_yuv420p10le) ? 2 : 0;
+    const int in_bits = (src_kind == 0) ? 8 : 10;
+    const int out_bits = dst_10bit ? 10 : 8;
+    strix_build_range_luts(ctx, in_bits, out_bits, ctx->full_range, dst_full);
+
+    uint8_t *src_luma = *(uint8_t **)(frame + 0x00);
+    uint8_t *src_cb = *(uint8_t **)(frame + 0x08);
+    uint8_t *src_cr = *(uint8_t **)(frame + 0x10);
+    const int stride_luma = *(int *)(frame + 0x40);
+    const int stride_cb = *(int *)(frame + 0x44);
+    const int stride_cr = *(int *)(frame + 0x48);
+    const int chroma_w = (width + 1) / 2;
+    const int chroma_h = (height + 1) / 2;
+    const uint16_t *lut_luma = ctx->lut_luma;
+    const uint16_t *lut_chroma = ctx->lut_chroma;
+
+    for (int row = 0; row < height; row++) {
+        const uint8_t *src_row = src_luma + (size_t)row * (size_t)stride_luma;
+        if (dst_10bit) {
+            uint16_t *out_row = (uint16_t *)(dst_y + (size_t)row * dst_bpr_y);
+            for (int col = 0; col < width; col++) out_row[col] = (uint16_t)(lut_luma[strix_read_code(src_row, col, src_kind)] << 6);
+        } else {
+            uint8_t *out_row = dst_y + (size_t)row * dst_bpr_y;
+            for (int col = 0; col < width; col++) out_row[col] = (uint8_t)lut_luma[strix_read_code(src_row, col, src_kind)];
+        }
+    }
+    for (int row = 0; row < chroma_h; row++) {
+        const uint8_t *cb_row = src_cb + (size_t)row * (size_t)stride_cb;
+        const uint8_t *cr_row = src_planar ? src_cr + (size_t)row * (size_t)stride_cr : NULL;
+        for (int col = 0; col < chroma_w; col++) {
+            uint16_t cb_code = src_planar ? strix_read_code(cb_row, col, src_kind) : strix_read_code(cb_row, 2 * col, src_kind);
+            uint16_t cr_code = src_planar ? strix_read_code(cr_row, col, src_kind) : strix_read_code(cb_row, 2 * col + 1, src_kind);
+            if (dst_10bit) {
+                uint16_t *out_row = (uint16_t *)(dst_uv + (size_t)row * dst_bpr_uv);
+                out_row[2 * col] = (uint16_t)(lut_chroma[cb_code] << 6);
+                out_row[2 * col + 1] = (uint16_t)(lut_chroma[cr_code] << 6);
+            } else {
+                uint8_t *out_row = dst_uv + (size_t)row * dst_bpr_uv;
+                out_row[2 * col] = (uint8_t)lut_chroma[cb_code];
+                out_row[2 * col + 1] = (uint8_t)lut_chroma[cr_code];
+            }
+        }
+    }
 }
 
 static void attach_color_properties(CMVideoFormatDescriptionRef fmt, CVPixelBufferRef pb, Boolean is_bt2020) {
@@ -1213,7 +1608,7 @@ static CVPixelBufferRef copy_avframe_to_pixelbuffer(StrixDecoderCtx *ctx, uint8_
     if (w <= 0 || h <= 0) return NULL;
 
     const Boolean frame_10bit = (fmt == g_fmt_p010le || fmt == g_fmt_yuv420p10le);
-    OSType target_ostype = select_preferred_pool_format(frame_10bit, ctx->full_range);
+    OSType target_ostype = strix_choose_output_format(ctx, frame_10bit);
     int out_w = w, out_h = h;
     Boolean half_scale = false;
     const Boolean want_rgb_pool = (target_ostype == kCVPixelFormatType_32BGRA || target_ostype == kStrixPixelFormat_ARGB2101010);
@@ -1273,7 +1668,16 @@ static CVPixelBufferRef copy_avframe_to_pixelbuffer(StrixDecoderCtx *ctx, uint8_
     uint8_t *dst_uv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     size_t dst_bpr_uv = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 
-    if ((fmt == g_fmt_nv12 && want_8bit_nv12) || (fmt == g_fmt_p010le && want_10bit_p010)) {
+    const Boolean dst_full_range = (actual_fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                                    actual_fmt == STRIX_FOURCC_XF20);
+    const Boolean known_src = (fmt == g_fmt_nv12 || fmt == g_fmt_p010le || fmt == g_fmt_yuv420p || fmt == g_fmt_yuv420p10le);
+    if ((want_8bit_nv12 || want_10bit_p010) && known_src && dst_full_range != ctx->full_range) {
+        uint64_t conv_start_ns = strix_now_ns();
+        strix_copy_with_range_lut(ctx, frame, fmt, w, h, dst_y, dst_bpr_y, dst_uv, dst_bpr_uv,
+                                  want_10bit_p010, dst_full_range);
+        strix_stat_add(STRIX_STAT_RANGE_CONV_NS, strix_now_ns() - conv_start_ns);
+        strix_stat_add(STRIX_STAT_RANGE_CONV_FRAMES, 1);
+    } else if ((fmt == g_fmt_nv12 && want_8bit_nv12) || (fmt == g_fmt_p010le && want_10bit_p010)) {
         const size_t bpp_y  = (fmt == g_fmt_p010le) ? 2u : 1u;
         const size_t row_y  = (size_t)w * bpp_y;
         const size_t row_uv = (size_t)uv_w * 2u * bpp_y;
@@ -1523,10 +1927,10 @@ static CVPixelBufferRef transfer_hwframe_direct_to_pixelbuffer(StrixDecoderCtx *
     return pb;
 }
 
-static int transfer_hwframe_reusable(StrixDecoderCtx *ctx) {
-    int w = *(int *)(ctx->hw_frame + 0x68);
-    int h = *(int *)(ctx->hw_frame + 0x6c);
-    AVBufferRef *hw_fctx = *(AVBufferRef **)(ctx->hw_frame + 0x148);
+static int transfer_hwframe_reusable(StrixDecoderCtx *ctx, uint8_t *hw_src) {
+    int w = *(int *)(hw_src + 0x68);
+    int h = *(int *)(hw_src + 0x6c);
+    AVBufferRef *hw_fctx = *(AVBufferRef **)(hw_src + 0x148);
     int sw_fmt = ctx->is_10bit ? g_fmt_p010le : g_fmt_nv12;
 
     if (w > 0 && h > 0 && hw_fctx && sw_fmt >= 0) {
@@ -1559,7 +1963,7 @@ static int transfer_hwframe_reusable(StrixDecoderCtx *ctx) {
             *(AVBufferRef **)(ctx->sw_frame + 0xb8) = av_buffer_create(ctx->scratch_buf, need, noop_buf_free, NULL, 0);
 
             pthread_mutex_lock(&g_vcn_lock);
-            int trc = av_hwframe_transfer_data(ctx->sw_frame, ctx->hw_frame, 0);
+            int trc = av_hwframe_transfer_data(ctx->sw_frame, hw_src, 0);
             pthread_mutex_unlock(&g_vcn_lock);
             if (trc == 0) return 0;
             if (trc == STRIX_AVERROR_EXTERNAL) return trc;
@@ -1569,12 +1973,128 @@ static int transfer_hwframe_reusable(StrixDecoderCtx *ctx) {
     // Fallback to FFmpeg-allocated transfer buffer if format changed mid-stream
     pthread_mutex_lock(&g_vcn_lock);
     av_frame_unref(ctx->sw_frame);
-    int trc = av_hwframe_transfer_data(ctx->sw_frame, ctx->hw_frame, 0);
+    int trc = av_hwframe_transfer_data(ctx->sw_frame, hw_src, 0);
     pthread_mutex_unlock(&g_vcn_lock);
     return trc;
 }
 
+static void strix_fail_everything(StrixDecoderCtx *ctx, OSStatus err, VTDecodeInfoFlags base_info) {
+    strix_capture_clear(ctx);
+    strix_open_discard(ctx, err, base_info);
+    strix_held_fail_all(ctx, err, base_info);
+    fail_all_pending_locked(ctx, err, base_info);
+}
+
+static OSStatus strix_direct_finish_picture(StrixDecoderCtx *ctx, uint8_t *pic_frame, VTDecodeFrameRef fref,
+                                            int dnd, int64_t pts_key, uint64_t seq, VTDecodeInfoFlags base_info) {
+    if (dnd) {
+        av_frame_free((void **)&pic_frame);
+        if (ctx->session && fref) {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, fref, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+        }
+        return noErr;
+    }
+    if (ctx->avctx) {
+        int vis_w = *(int *)(ctx->avctx + 0x70);
+        int vis_h = *(int *)(ctx->avctx + 0x74);
+        int cur_w = *(int *)(pic_frame + 0x68);
+        int cur_h = *(int *)(pic_frame + 0x6c);
+        if (vis_w > 0 && vis_h > 0 && vis_w <= cur_w && vis_h <= cur_h) {
+            *(int *)(pic_frame + 0x68) = vis_w;
+            *(int *)(pic_frame + 0x6c) = vis_h;
+        }
+    }
+    CVPixelBufferRef pb = NULL;
+    int trc = transfer_hwframe_reusable(ctx, pic_frame);
+    if (trc == 0) {
+        ctx->consec_xfer_errors = 0;
+        pb = copy_avframe_to_pixelbuffer(ctx, ctx->sw_frame);
+    }
+    av_frame_unref(ctx->sw_frame);
+    av_frame_free((void **)&pic_frame);
+
+    if (!pb) {
+        strix_stat_add(STRIX_STAT_XFER_FAIL, 1);
+        Boolean fatal_xfer = (trc == STRIX_AVERROR_EXTERNAL) ||
+                             (trc < 0 && (!check_phx_vcn_up() || ++ctx->consec_xfer_errors >= 3));
+        if (fatal_xfer) {
+            atomic_store(&ctx->hw_broken, 1);
+            invalidate_vulkan_device_cache();
+            if (ctx->session && fref) {
+                VTDecoderSessionEmitDecodedFrame(ctx->session, fref, kVTVideoDecoderMalfunctionErr,
+                                                 kVTDecodeInfo_FrameDropped | base_info, NULL);
+            }
+            strix_fail_everything(ctx, kVTVideoDecoderMalfunctionErr, base_info);
+            return kVTVideoDecoderMalfunctionErr;
+        }
+        if (ctx->session && fref) {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, fref, kVTAllocationFailedErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+        }
+        return noErr;
+    }
+
+    if (ctx->temporal_processing) {
+        strix_held_insert(ctx, fref, pb, pts_key, seq, base_info);
+        return noErr;
+    }
+    if (ctx->session && fref) {
+        VTDecoderSessionEmitDecodedFrame(ctx->session, fref, noErr, base_info, pb);
+    }
+    CFRelease(pb);
+    strix_stat_add(STRIX_STAT_DIRECT_EMITS, 1);
+    return noErr;
+}
+
+static OSStatus strix_direct_finish_open(StrixDecoderCtx *ctx, VTDecodeInfoFlags base_info) {
+    if (!ctx->open_valid) return noErr;
+    uint8_t *pic_frame = ctx->open_frame;
+    VTDecodeFrameRef fref = ctx->open_ref;
+    ctx->open_frame = NULL;
+    ctx->open_ref = NULL;
+    ctx->open_valid = false;
+    return strix_direct_finish_picture(ctx, pic_frame, fref, ctx->open_dnd, ctx->open_pts, ctx->open_seq, base_info);
+}
+
+static OSStatus strix_direct_drain(StrixDecoderCtx *ctx, VTDecodeInfoFlags base_info) {
+    while (1) {
+        pthread_mutex_lock(&g_vcn_lock);
+        g_active_hw_reject = &ctx->hw_format_rejected;
+        g_active_capture = ctx;
+        int rc = avcodec_receive_frame(ctx->avctx, ctx->hw_frame);
+        g_active_capture = NULL;
+        g_active_hw_reject = NULL;
+        pthread_mutex_unlock(&g_vcn_lock);
+
+        if (rc != 0) {
+            if (rc == STRIX_AVERROR_EXTERNAL || atomic_load(&ctx->hw_format_rejected) != 0) {
+                atomic_store(&ctx->hw_broken, 1);
+                invalidate_vulkan_device_cache();
+                strix_fail_everything(ctx, kVTVideoDecoderMalfunctionErr, base_info);
+                return kVTVideoDecoderMalfunctionErr;
+            }
+            break;
+        }
+        int ffmt = *(int *)(ctx->hw_frame + 0x74);
+        int64_t out_pts = *(int64_t *)(ctx->hw_frame + 0x88);
+        av_frame_unref(ctx->hw_frame);
+        if (ffmt != g_fmt_vulkan) {
+            atomic_store(&ctx->hw_broken, 1);
+            invalidate_vulkan_device_cache();
+            strix_fail_everything(ctx, kVTVideoDecoderMalfunctionErr, base_info);
+            return kVTVideoDecoderMalfunctionErr;
+        }
+        if (out_pts != AV_NOPTS_VAL && (!ctx->out_seen || out_pts > ctx->out_max_pts)) {
+            ctx->out_max_pts = out_pts;
+            ctx->out_seen = true;
+        }
+    }
+    return noErr;
+}
+
 static OSStatus drain_received_frames(StrixDecoderCtx *ctx, VTDecodeInfoFlags base_info) {
+    if (ctx->direct_mode) {
+        return strix_direct_drain(ctx, base_info);
+    }
     while (1) {
         pthread_mutex_lock(&g_vcn_lock);
         g_active_hw_reject = &ctx->hw_format_rejected;
@@ -1615,7 +2135,7 @@ static OSStatus drain_received_frames(StrixDecoderCtx *ctx, VTDecodeInfoFlags ba
                 VTDecoderSessionEmitDecodedFrame(ctx->session, fref, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
             } else {
                 CVPixelBufferRef pb = NULL;
-                int trc = transfer_hwframe_reusable(ctx);
+                int trc = transfer_hwframe_reusable(ctx, ctx->hw_frame);
                 if (trc == 0) {
                     ctx->consec_xfer_errors = 0;
                     pb = copy_avframe_to_pixelbuffer(ctx, ctx->sw_frame);
@@ -1647,10 +2167,39 @@ static OSStatus drain_received_frames(StrixDecoderCtx *ctx, VTDecodeInfoFlags ba
 
 static OSStatus flush_decoder_locked(StrixDecoderCtx *ctx, VTDecodeInfoFlags base_info) {
     if (atomic_load(&ctx->hw_broken) != 0) {
-        fail_all_pending_locked(ctx, kVTVideoDecoderMalfunctionErr, base_info);
+        strix_fail_everything(ctx, kVTVideoDecoderMalfunctionErr, base_info);
         ctx->has_last_ts = false;
         ctx->has_last_pts = false;
         return kVTVideoDecoderMalfunctionErr;
+    }
+    if (ctx->direct_mode) {
+        OSStatus direct_err = strix_direct_finish_open(ctx, base_info);
+        if (direct_err == noErr && ctx->avctx) {
+            pthread_mutex_lock(&g_vcn_lock);
+            g_active_hw_reject = &ctx->hw_format_rejected;
+            avcodec_send_packet(ctx->avctx, NULL);
+            g_active_hw_reject = NULL;
+            pthread_mutex_unlock(&g_vcn_lock);
+            direct_err = strix_direct_drain(ctx, base_info);
+        }
+        if (direct_err == noErr) {
+            strix_held_emit_all(ctx, base_info);
+        }
+        if (ctx->avctx) {
+            pthread_mutex_lock(&g_vcn_lock);
+            avcodec_flush_buffers(ctx->avctx);
+            pthread_mutex_unlock(&g_vcn_lock);
+        }
+        if (direct_err != noErr) {
+            strix_fail_everything(ctx, direct_err, base_info);
+        } else {
+            strix_capture_clear(ctx);
+            drop_all_pending(ctx);
+        }
+        ctx->out_seen = false;
+        ctx->has_last_ts = false;
+        ctx->has_last_pts = false;
+        return direct_err;
     }
     OSStatus err = noErr;
     if (ctx->avctx) {
@@ -1948,17 +2497,8 @@ static void strix_h264_skip_hrd(StrixBitReader *reader) {
     strix_br_skip_bits(reader, 20u);
 }
 
-static int strix_rewrite_h264_sps_nal(const uint8_t *nal, size_t nal_len, uint8_t **out_buf, size_t *out_len) {
-    if (!nal || nal_len < 4 || (nal[0] & 0x1Fu) != 7u) return 0;
-    uint8_t *rbsp = (uint8_t *)malloc(nal_len);
-    if (!rbsp) return 0;
-    size_t rbsp_len = strix_epb_unescape(nal + 1, nal_len - 1, rbsp);
-    if (rbsp_len < 4) {
-        free(rbsp);
-        return 0;
-    }
-
-    StrixBitReader reader = { rbsp, rbsp_len * 8u, 0, 0 };
+static int strix_h264_sps_read_head(StrixBitReader *reader_ptr) {
+    StrixBitReader reader = *reader_ptr;
     uint32_t profile_idc = strix_br_read_bits(&reader, 8);
     strix_br_skip_bits(&reader, 16u);
     (void)strix_br_read_ue(&reader);
@@ -1999,8 +2539,8 @@ static int strix_rewrite_h264_sps_nal(const uint8_t *nal, size_t nal_len, uint8_
         (void)strix_br_read_se(&reader);
         uint32_t num_ref_cycle = strix_br_read_ue(&reader);
         if (num_ref_cycle > 256u) {
-            free(rbsp);
-            return 0;
+            *reader_ptr = reader;
+            return -1;
         }
         for (uint32_t cycle_idx = 0; cycle_idx < num_ref_cycle && !reader.error; cycle_idx++) {
             (void)strix_br_read_se(&reader);
@@ -2010,8 +2550,61 @@ static int strix_rewrite_h264_sps_nal(const uint8_t *nal, size_t nal_len, uint8_
     strix_br_skip_bits(&reader, 1u);
     (void)strix_br_read_ue(&reader);
     (void)strix_br_read_ue(&reader);
-    if (strix_br_read_bits(&reader, 1) == 0u) {
+    uint32_t frame_mbs_only = strix_br_read_bits(&reader, 1);
+    if (frame_mbs_only == 0u) {
         strix_br_skip_bits(&reader, 1u);
+    }
+    *reader_ptr = reader;
+    if (reader.error) return -1;
+    return frame_mbs_only ? 1 : 0;
+}
+
+static int strix_h264_sps_progressive(const uint8_t *nal, size_t nal_len) {
+    if (!nal || nal_len < 4 || (nal[0] & 0x1Fu) != 7u) return -1;
+    uint8_t *rbsp = (uint8_t *)malloc(nal_len);
+    if (!rbsp) return -1;
+    size_t rbsp_len = strix_epb_unescape(nal + 1, nal_len - 1, rbsp);
+    int result = -1;
+    if (rbsp_len >= 4) {
+        StrixBitReader reader = { rbsp, rbsp_len * 8u, 0, 0 };
+        result = strix_h264_sps_read_head(&reader);
+    }
+    free(rbsp);
+    return result;
+}
+
+static int strix_h264_avcc_progressive(const uint8_t *avcc, size_t avcc_len) {
+    if (!avcc || avcc_len < 8) return -1;
+    int sps_total = avcc[5] & 0x1F;
+    size_t pos = 6;
+    int result = -1;
+    for (int sps_idx = 0; sps_idx < sps_total; sps_idx++) {
+        if (pos + 2 > avcc_len) break;
+        size_t sps_len = ((size_t)avcc[pos] << 8) | (size_t)avcc[pos + 1];
+        pos += 2;
+        if (pos + sps_len > avcc_len) break;
+        int sps_result = strix_h264_sps_progressive(avcc + pos, sps_len);
+        if (sps_result == 0) return 0;
+        if (sps_result == 1) result = 1;
+        pos += sps_len;
+    }
+    return result;
+}
+
+static int strix_rewrite_h264_sps_nal(const uint8_t *nal, size_t nal_len, uint8_t **out_buf, size_t *out_len) {
+    if (!nal || nal_len < 4 || (nal[0] & 0x1Fu) != 7u) return 0;
+    uint8_t *rbsp = (uint8_t *)malloc(nal_len);
+    if (!rbsp) return 0;
+    size_t rbsp_len = strix_epb_unescape(nal + 1, nal_len - 1, rbsp);
+    if (rbsp_len < 4) {
+        free(rbsp);
+        return 0;
+    }
+
+    StrixBitReader reader = { rbsp, rbsp_len * 8u, 0, 0 };
+    if (strix_h264_sps_read_head(&reader) < 0) {
+        free(rbsp);
+        return 0;
     }
     strix_br_skip_bits(&reader, 1u);
     if (strix_br_read_bits(&reader, 1) != 0u) {
@@ -2467,6 +3060,15 @@ static OSStatus open_ffmpeg_vcn_locked(StrixDecoderCtx *ctx, CMVideoFormatDescri
 
     *(int *)(avctx + 0x70) = dim.width;
     *(int *)(avctx + 0x74) = dim.height;
+    Boolean direct_capable = false;
+    Boolean sps_interlaced = false;
+    if (ctx->codec_type == kCMVideoCodecType_H264 || ctx->codec_type == kCMVideoCodecType_HEVC) {
+        void **get_buffer2_slot = (void **)(avctx + STRIX_AVCTX_GET_BUFFER2_OFF);
+        if (*get_buffer2_slot == (void *)avcodec_default_get_buffer2) {
+            *get_buffer2_slot = (void *)strix_capture_get_buffer2;
+            direct_capable = true;
+        }
+    }
     // VP9 parses sequence headers directly from uncompressed frame headers; avcC/hvcC/av1C go to extradata.
     int parsed_nal_len_size = 4;
     if (extra && ctx->codec_type != kStrixCodecType_VP9) {
@@ -2477,6 +3079,7 @@ static OSStatus open_ffmpeg_vcn_locked(StrixDecoderCtx *ctx, CMVideoFormatDescri
             if (candidate_len == 1 || candidate_len == 2 || candidate_len == 4) {
                 parsed_nal_len_size = candidate_len;
             }
+            sps_interlaced = (strix_h264_avcc_progressive(raw_extra, (size_t)elen) == 0);
         } else if (ctx->codec_type != kCMVideoCodecType_H264 && ctx->codec_type != kStrixCodecType_AV1 && elen >= 23) {
             int candidate_len = (raw_extra[21] & 0x03) + 1;
             if (candidate_len == 1 || candidate_len == 2 || candidate_len == 4) {
@@ -2485,7 +3088,7 @@ static OSStatus open_ffmpeg_vcn_locked(StrixDecoderCtx *ctx, CMVideoFormatDescri
         }
         uint8_t *rewritten_ed = NULL;
         size_t rewritten_len = 0;
-        if (!ctx->temporal_processing) {
+        if (!ctx->temporal_processing && !direct_capable) {
             if (ctx->codec_type == kCMVideoCodecType_H264) {
                 (void)strix_rewrite_avcc_extradata(raw_extra, (size_t)elen, &rewritten_ed, &rewritten_len);
             } else if (ctx->codec_type != kStrixCodecType_AV1) {
@@ -2548,6 +3151,12 @@ static OSStatus open_ffmpeg_vcn_locked(StrixDecoderCtx *ctx, CMVideoFormatDescri
     ctx->avctx = avctx;
     ctx->width = dim.width;
     ctx->height = dim.height;
+    ctx->direct_mode = direct_capable;
+    const char *force_defer_env = getenv("STRIX_VCN_FIELD_DEFER");
+    Boolean force_defer = force_defer_env != NULL && strcmp(force_defer_env, "1") == 0;
+    ctx->field_defer = direct_capable && (sps_interlaced || force_defer);
+    ctx->out_seen = false;
+    strix_stat_add(direct_capable ? STRIX_STAT_DIRECT_SESSIONS : STRIX_STAT_LEGACY_SESSIONS, 1);
     atomic_store(&ctx->hw_broken, 0);
     atomic_store(&ctx->hw_format_rejected, 0);
     ctx->consec_xfer_errors = 0;
@@ -2584,6 +3193,111 @@ static OSStatus open_ffmpeg_vcn_locked(StrixDecoderCtx *ctx, CMVideoFormatDescri
 // ============================================================================
 // CMBaseObject & VTVideoDecoder VTable Implementations
 // ============================================================================
+static dispatch_queue_t strix_watchdog_queue(void) {
+    static dispatch_queue_t watchdog_queue = NULL;
+    static dispatch_once_t watchdog_once;
+    dispatch_once(&watchdog_once, ^{
+        watchdog_queue = dispatch_queue_create("org.strixarc.vcn.watchdog", DISPATCH_QUEUE_SERIAL);
+    });
+    return watchdog_queue;
+}
+
+static void strix_ctx_release(StrixDecoderCtx *ctx) {
+    if (atomic_fetch_sub_explicit(&ctx->refcount, 1, memory_order_acq_rel) == 1) {
+        pthread_mutex_destroy(&ctx->mutex);
+        free(ctx);
+    }
+}
+
+static Boolean strix_has_waiting_work(const StrixDecoderCtx *ctx) {
+    if (ctx->open_valid || strix_held_count(ctx) > 0) return true;
+    for (int pend_idx = 0; pend_idx < MAX_PENDING_FRAMES; pend_idx++) {
+        if (ctx->pending[pend_idx].in_use) return true;
+    }
+    return false;
+}
+
+static void strix_watchdog_arm(StrixDecoderCtx *ctx) {
+    if (!ctx->watchdog) return;
+    if (strix_has_waiting_work(ctx)) {
+        dispatch_source_set_timer(ctx->watchdog,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)STRIX_STALL_MS * (int64_t)NSEC_PER_MSEC),
+                                  DISPATCH_TIME_FOREVER, 50ull * NSEC_PER_MSEC);
+        ctx->watchdog_armed = true;
+    } else if (ctx->watchdog_armed) {
+        dispatch_source_set_timer(ctx->watchdog, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        ctx->watchdog_armed = false;
+    }
+}
+
+static void strix_watchdog_fire(StrixDecoderCtx *ctx) {
+    pthread_mutex_lock(&ctx->mutex);
+    ctx->watchdog_armed = false;
+    if (ctx->dead || !ctx->session) {
+        pthread_mutex_unlock(&ctx->mutex);
+        return;
+    }
+    uint64_t idle_ns = strix_now_ns() - ctx->last_activity_ns;
+    if (idle_ns + 20ull * NSEC_PER_MSEC < (uint64_t)STRIX_STALL_MS * NSEC_PER_MSEC) {
+        strix_watchdog_arm(ctx);
+        pthread_mutex_unlock(&ctx->mutex);
+        return;
+    }
+    VTDecodeInfoFlags base_info = ctx->last_base_info;
+    if (ctx->open_valid) {
+        strix_stat_add(STRIX_STAT_TIMEOUT_EMITS, 1);
+        (void)strix_direct_finish_open(ctx, base_info);
+    }
+    int held_total = strix_held_count(ctx);
+    if (held_total > 0) {
+        strix_stat_add(STRIX_STAT_TIMEOUT_EMITS, (uint64_t)held_total);
+        strix_held_emit_all(ctx, base_info);
+    }
+    for (int pend_idx = 0; pend_idx < MAX_PENDING_FRAMES; pend_idx++) {
+        if (!ctx->pending[pend_idx].in_use) continue;
+        VTDecodeFrameRef fref = ctx->pending[pend_idx].frameRef;
+        ctx->pending[pend_idx].in_use = 0;
+        ctx->pending[pend_idx].frameRef = NULL;
+        strix_stat_add(STRIX_STAT_TIMEOUT_DROPS, 1);
+        if (fref) {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, fref, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+        }
+    }
+    os_log(OS_LOG_DEFAULT, "StrixVCNDecoder watchdog flushed stalled output (held=%d)", held_total);
+    pthread_mutex_unlock(&ctx->mutex);
+}
+
+static void strix_watchdog_create(StrixDecoderCtx *ctx) {
+    if (ctx->watchdog) return;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, strix_watchdog_queue());
+    if (!timer) return;
+    atomic_fetch_add_explicit(&ctx->refcount, 1, memory_order_acq_rel);
+    dispatch_source_set_event_handler(timer, ^{
+        strix_watchdog_fire(ctx);
+    });
+    dispatch_source_set_cancel_handler(timer, ^{
+        strix_ctx_release(ctx);
+    });
+    dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    dispatch_resume(timer);
+    ctx->watchdog = timer;
+    ctx->watchdog_armed = false;
+}
+
+static void strix_legacy_window_check(StrixDecoderCtx *ctx, VTDecodeInfoFlags base_info) {
+    for (int pend_idx = 0; pend_idx < MAX_PENDING_FRAMES; pend_idx++) {
+        PendingFrame *entry = &ctx->pending[pend_idx];
+        if (!entry->in_use || entry->seq + STRIX_LEGACY_WINDOW > ctx->next_seq) continue;
+        VTDecodeFrameRef fref = entry->frameRef;
+        entry->in_use = 0;
+        entry->frameRef = NULL;
+        strix_stat_add(STRIX_STAT_WINDOW_DROPS, 1);
+        if (ctx->session && fref) {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, fref, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+        }
+    }
+}
+
 static OSStatus strix_finalize(CMBaseObjectRef obj) {
     StrixDecoderCtx **storage = (StrixDecoderCtx **)CMBaseObjectGetDerivedStorage(obj);
     if (!storage || !*storage) return noErr;
@@ -2591,6 +3305,10 @@ static OSStatus strix_finalize(CMBaseObjectRef obj) {
     *storage = NULL;
 
     pthread_mutex_lock(&ctx->mutex);
+    ctx->dead = true;
+    strix_capture_clear(ctx);
+    strix_open_discard(ctx, noErr, 0);
+    strix_held_fail_all(ctx, noErr, 0);
     drop_all_pending(ctx);
     clear_aligned_ring(ctx);
     if (ctx->sw_frame) av_frame_free((void **)&ctx->sw_frame);
@@ -2613,10 +3331,15 @@ static OSStatus strix_finalize(CMBaseObjectRef obj) {
     if (ctx->extradata_cf) CFRelease(ctx->extradata_cf);
     if (ctx->format_desc) CFRelease(ctx->format_desc);
     ctx->session = NULL;
+    dispatch_source_t timer = ctx->watchdog;
+    ctx->watchdog = NULL;
     pthread_mutex_unlock(&ctx->mutex);
 
-    pthread_mutex_destroy(&ctx->mutex);
-    free(ctx);
+    if (timer) {
+        dispatch_source_cancel(timer);
+        dispatch_release(timer);
+    }
+    strix_ctx_release(ctx);
     return noErr;
 }
 
@@ -2689,6 +3412,8 @@ static OSStatus strix_start_session(VTVideoDecoderRef dec, VTDecoderSessionRef s
 
     pthread_mutex_lock(&ctx->mutex);
     ctx->session = session;
+    ctx->req_fmt_loaded = false;
+    strix_watchdog_create(ctx);
     OSStatus err = open_ffmpeg_vcn_locked(ctx, fmt);
     if (err == noErr) {
         atomic_store(&ctx->hw_session_active, 1);
@@ -2726,6 +3451,8 @@ static OSStatus strix_decode_frame(
     VTDecodeInfoFlags base_info = (frameFlags & kVTDecodeFrame_EnableAsynchronousDecompression)
         ? kVTDecodeInfo_Asynchronous : 0;
     if (infoOut) *infoOut = base_info;
+    ctx->last_activity_ns = strix_now_ns();
+    ctx->last_base_info = base_info;
 
     if (atomic_load(&ctx->hw_broken) != 0) {
         VTDecoderSessionEmitDecodedFrame(ctx->session, frameRef, kVTVideoDecoderMalfunctionErr,
@@ -2752,7 +3479,7 @@ static OSStatus strix_decode_frame(
         if (want_temporal != ctx->temporal_processing &&
             ctx->codec_type != kStrixCodecType_AV1 && ctx->codec_type != kStrixCodecType_VP9) {
             ctx->temporal_processing = want_temporal;
-            need_mode_reopen = true;
+            need_mode_reopen = !ctx->direct_mode;
         }
     }
 
@@ -2888,7 +3615,7 @@ static OSStatus strix_decode_frame(
         pthread_mutex_unlock(&ctx->mutex);
         return noErr;
     }
-    if (!ctx->temporal_processing &&
+    if (!ctx->temporal_processing && !ctx->direct_mode &&
         ctx->codec_type != kStrixCodecType_AV1 && ctx->codec_type != kStrixCodecType_VP9) {
         uint8_t *rewritten_pkt = NULL;
         size_t rewritten_pkt_len = 0;
@@ -2908,6 +3635,95 @@ static OSStatus strix_decode_frame(
     }
     *(int64_t *)(ctx->pkt + 0x08) = pts_key;
     *(int64_t *)(ctx->pkt + 0x10) = dts_key;
+
+    if (ctx->direct_mode) {
+        uint64_t direct_seq = ++ctx->next_seq;
+        strix_capture_clear(ctx);
+        ctx->out_seen = false;
+        pthread_mutex_lock(&g_vcn_lock);
+        g_active_hw_reject = &ctx->hw_format_rejected;
+        g_active_capture = ctx;
+        int direct_send_rc = avcodec_send_packet(ctx->avctx, ctx->pkt);
+        g_active_capture = NULL;
+        g_active_hw_reject = NULL;
+        pthread_mutex_unlock(&g_vcn_lock);
+        av_packet_unref(ctx->pkt);
+
+        if (direct_send_rc < 0) {
+            strix_capture_clear(ctx);
+            Boolean fatal_hw = (atomic_load(&ctx->hw_format_rejected) != 0) ||
+                               (direct_send_rc == STRIX_AVERROR_EXTERNAL) ||
+                               !check_phx_vcn_up();
+            if (fatal_hw) {
+                atomic_store(&ctx->hw_broken, 1);
+                invalidate_vulkan_device_cache();
+                VTDecoderSessionEmitDecodedFrame(ctx->session, frameRef, kVTVideoDecoderMalfunctionErr,
+                                                 kVTDecodeInfo_FrameDropped | base_info, NULL);
+                strix_fail_everything(ctx, kVTVideoDecoderMalfunctionErr, base_info);
+                strix_watchdog_arm(ctx);
+                pthread_mutex_unlock(&ctx->mutex);
+                return kVTVideoDecoderMalfunctionErr;
+            }
+            strix_stat_add(STRIX_STAT_NOPIC_DROPS, 1);
+            VTDecoderSessionEmitDecodedFrame(ctx->session, frameRef, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+            strix_watchdog_arm(ctx);
+            pthread_mutex_unlock(&ctx->mutex);
+            return noErr;
+        }
+
+        OSStatus direct_err = strix_direct_drain(ctx, base_info);
+        if (direct_err != noErr) {
+            VTDecoderSessionEmitDecodedFrame(ctx->session, frameRef, direct_err,
+                                             kVTDecodeInfo_FrameDropped | base_info, NULL);
+            strix_watchdog_arm(ctx);
+            pthread_mutex_unlock(&ctx->mutex);
+            return direct_err;
+        }
+
+        uint8_t *pic_frame = strix_capture_take_current(ctx);
+        if (ctx->field_defer) {
+            if (ctx->open_valid) {
+                direct_err = strix_direct_finish_open(ctx, base_info);
+            }
+            if (direct_err != noErr) {
+                if (pic_frame) av_frame_free((void **)&pic_frame);
+                VTDecoderSessionEmitDecodedFrame(ctx->session, frameRef, direct_err,
+                                                 kVTDecodeInfo_FrameDropped | base_info, NULL);
+            } else if (pic_frame) {
+                ctx->open_valid = true;
+                ctx->open_frame = pic_frame;
+                ctx->open_ref = frameRef;
+                ctx->open_dnd = do_not_display;
+                ctx->open_pts = pts_key;
+                ctx->open_seq = direct_seq;
+                strix_stat_add(STRIX_STAT_FIELD_DEFER, 1);
+            } else {
+                strix_stat_add(STRIX_STAT_NOPIC_DROPS, 1);
+                VTDecoderSessionEmitDecodedFrame(ctx->session, frameRef, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+            }
+        } else if (pic_frame) {
+            direct_err = strix_direct_finish_picture(ctx, pic_frame, frameRef, do_not_display, pts_key, direct_seq, base_info);
+        } else {
+            strix_stat_add(STRIX_STAT_NOPIC_DROPS, 1);
+            VTDecoderSessionEmitDecodedFrame(ctx->session, frameRef, noErr, kVTDecodeInfo_FrameDropped | base_info, NULL);
+        }
+
+        if (direct_err == noErr && ctx->temporal_processing) {
+            if (ctx->out_seen) {
+                strix_held_emit_upto(ctx, ctx->out_max_pts, base_info);
+            }
+            while (strix_held_count(ctx) > STRIX_TP_HOLD_CAP) {
+                int min_idx = strix_held_min_index(ctx);
+                if (min_idx < 0) break;
+                strix_held_emit_index(ctx, min_idx, base_info);
+                strix_stat_add(STRIX_STAT_TP_FORCED_EMITS, 1);
+            }
+        }
+        ctx->out_seen = false;
+        strix_watchdog_arm(ctx);
+        pthread_mutex_unlock(&ctx->mutex);
+        return direct_err;
+    }
 
     // Record pending frameRef slot (evict oldest if full)
     int slot = -1;
@@ -2958,6 +3774,10 @@ static OSStatus strix_decode_frame(
     }
 
     OSStatus drain_err = drain_received_frames(ctx, base_info);
+    if (drain_err == noErr) {
+        strix_legacy_window_check(ctx, base_info);
+    }
+    strix_watchdog_arm(ctx);
 
     pthread_mutex_unlock(&ctx->mutex);
     return drain_err;
@@ -3009,6 +3829,7 @@ static OSStatus strix_finish_delayed(VTVideoDecoderRef dec) {
 
     pthread_mutex_lock(&ctx->mutex);
     OSStatus err = flush_decoder_locked(ctx, 0);
+    strix_watchdog_arm(ctx);
     pthread_mutex_unlock(&ctx->mutex);
     return err;
 }
@@ -3073,6 +3894,7 @@ static OSStatus create_decoder_common(CFAllocatorRef allocator, VTVideoDecoderRe
         return kVTAllocationFailedErr;
     }
     pthread_mutex_init(&ctx->mutex, NULL);
+    atomic_init(&ctx->refcount, 1);
     ctx->codec_type = codec_type;
     ctx->real_time = true;
     ctx->thread_count = 1;

@@ -47,10 +47,13 @@ Add to OpenCore `boot-args`. `phxdebug=1` must always stay.
 ## Useful Diagnostics
 
 ```bash
+./install.sh status                         # one-line Driver / Metal / VCN / OTA-Backup status
 tail -n 100 /var/log/phxboot.log            # boot-time GPU bring-up log
 ioreg -rc PhxAMDFB                           # framebuffer, panel and backlight state
 sysctl debug.phx_dvfs_status                 # current clock tier and power profile
 ```
+
+If a macOS OTA update clears `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`, `phxboot.sh` automatically validates `/Users/Shared/gpu/phxgpu_backup/PhxGPU.tgz`, restores `PhxGPU`, recreates `/Library/GPUBundles` symlinks, and retries acceleration on reboot. If the backup archive is missing, re-run `sudo ./install.sh` from the release package.
 
 Two runtime switches can help isolate performance or stability problems (they reset at reboot):
 
@@ -58,5 +61,12 @@ Two runtime switches can help isolate performance or stability problems (they re
 |---|---|
 | `sudo sysctl debug.phx_dvfs_auto=0` | Turn off adaptive clock tiers (simple boost only) |
 | `sudo sysctl debug.phx_wb_fence=0` | Use the older VRAM-based GPU fence instead of the low-overhead one |
+
+Optional per-process Metal environment variables for debugging:
+
+| Environment variable | Effect |
+|---|---|
+| `NVMTL_COMPUTE_WRITE_ALL=1` | Force all compute buffer bindings to be tracked as writable |
+| `NVMTL_COMPUTE_WAVE_SIZE=32` | Opt-in Wave32 compute subgroup sizing (automatically injects `RADV_PERFTEST=cswave32`) |
 
 When reporting a bug, include the log, the `ioreg` output, your `boot-args` and the steps to reproduce.

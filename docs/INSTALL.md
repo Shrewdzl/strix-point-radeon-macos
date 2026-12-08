@@ -21,18 +21,27 @@ If you use the [MECHREVO XingYao 14 EFI](https://github.com/Shrewdzl/MECHREVO-Xi
 
 ## 2. Install the Release Package
 
-Download the archive and `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases), then:
+Download `strix-point-radeon-macos-v1.1-preview.tar.gz` and its `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases), then extract and run the installer in two steps:
 
 ```bash
-shasum -a 256 -c strix-point-radeon-macos-v1.0-preview.tar.gz.sha256
-tar -xzf strix-point-radeon-macos-v1.0-preview.tar.gz
-cd strix-point-radeon-macos-release-pkg
+tar -xzf strix-point-radeon-macos-v1.1-preview.tar.gz
+cd strix-point-radeon-macos-v1.1-preview && sudo ./install.sh
+```
+
+Alternatively, double-click `Install-GPU-Driver.command` inside the extracted folder to run the guided terminal installer.
+
+Optional verification and dry-run commands:
+
+```bash
+shasum -a 256 -c strix-point-radeon-macos-v1.1-preview.tar.gz.sha256
+cd strix-point-radeon-macos-v1.1-preview
 shasum -a 256 -c SHA256SUMS.txt
 
-./install.sh status                                  # read-only check
-sudo ./install.sh install --pkg-root . --dry-run     # preview, changes nothing
-sudo ./install.sh install --pkg-root .               # install
+./install.sh status          # one-line health summary + detailed diagnostics
+sudo ./install.sh --dry-run  # preview planned changes without modifying disk
 ```
+
+Running `sudo ./install.sh` with no arguments is equivalent to `sudo ./install.sh install --pkg-root .` (the explicit `install --pkg-root ...` form remains fully supported).
 
 Reboot when the installer finishes.
 
@@ -41,9 +50,10 @@ Reboot when the installer finishes.
 1. Checks macOS version, CPU architecture, GPU PCI ID, SIP, `PhxBringup.kext` and `phxdebug=1`.
 2. Backs up any files it will replace to `/Users/Shared/gpu_backup/first_archive/` (created once, never overwritten).
 3. Downloads the 10 AMD GPU firmware files from `linux-firmware` (tag `20260916`) and verifies their SHA-256 checksums.
-4. Installs the Metal/Vulkan userspace driver, the VideoToolbox decoder and encoder plugins, and the runtime tools under `/Users/Shared/gpu/`.
-5. Installs `PhxAccel.kext` and `StrixAMDFB.kext` to `/Library/Extensions/` and rebuilds the Auxiliary Kernel Collection.
-6. Installs the boot, wake and clock-gating LaunchDaemons.
+4. Installs the Metal/Vulkan userspace driver (`NVMTLDriver` + translator v3.2 + Mesa RADV), the VideoToolbox decoder and encoder plugins, and the runtime tools under `/Users/Shared/gpu/`.
+5. Builds a verified `/Users/Shared/gpu/phxgpu_backup/PhxGPU.tgz` archive so `phxboot.sh` can automatically restore `PhxGPU` after a macOS OTA update.
+6. Installs `PhxAccel.kext` and `StrixAMDFB.kext` to `/Library/Extensions/` and rebuilds the Auxiliary Kernel Collection.
+7. Installs the boot, wake and clock-gating LaunchDaemons.
 
 ### Options
 
@@ -64,8 +74,9 @@ Reboot when the installer finishes.
 ## Uninstall
 
 ```bash
+sudo ./install.sh rollback             # move installed files to Trash and restore first_archive
 sudo ./install.sh uninstall --dry-run
 sudo ./install.sh uninstall
 ```
 
-Add `--restore-archive` to put back the original files from `/Users/Shared/gpu_backup/first_archive/`. Removed files are moved to the Trash, not deleted. Finally remove `PhxBringup.kext` and `phxdebug=1` from OpenCore if you no longer need them.
+`rollback` is a shortcut for `uninstall --restore-archive`, restoring the original files from `/Users/Shared/gpu_backup/first_archive/`. Removed files are moved to the Trash, not deleted. Finally remove `PhxBringup.kext` and `phxdebug=1` from OpenCore if you no longer need them.

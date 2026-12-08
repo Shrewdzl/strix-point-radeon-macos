@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StrixArc Contributors <contributors@strixarc.local>
+Date: Sun, 29 Nov 2026 00:00:00 +0000
+Subject: [PATCH 13/13] radv/darwin: skip per-submit BO handle list assembly
+
+On macOS, PhxBringup keeps all UMA buffer objects resident in the GPU
+address space and does not consume AMDGPU_CHUNK_ID_BO_HANDLES chunks
+during command submission. Building, merging, and freeing the per-submit
+drm_amdgpu_bo_list_entry array in radv_amdgpu_winsys_cs_submit_internal()
+adds avoidable CPU overhead on every Vulkan queue submission.
+
+Skip radv_amdgpu_get_bo_list() on Apple platforms so handles stays NULL
+and num_handles stays 0, matching the Darwin winsys kernel ABI.
+---
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index 0000000..1111111 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -1019,11 +1019,13 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+ 
+    u_rwlock_rdlock(&ws->global_bo_list.lock);
+ 
++#if !defined(__APPLE__)
+    result = radv_amdgpu_get_bo_list(ws, &cs_array[0], cs_count, initial_preamble_cs, initial_preamble_count,
+                                     continue_preamble_cs, continue_preamble_count, postamble_cs, postamble_count,
+                                     &num_handles, &handles);
+    if (result != VK_SUCCESS)
+       goto fail;
++#endif
+ 
+    /* Configure the CS request. */
+    const uint32_t *max_ib_per_ip = ws->info.max_submitted_ibs;
+-- 
+2.56.0

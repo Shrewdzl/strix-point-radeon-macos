@@ -702,7 +702,16 @@ static int nvmtl_skip_empty_on(void) {
     // completes, as Metal's do. WAS: only the part held them, so a texture the app had released died when that part
     // completed and the next dispatch wrote its destroyed image view (NVK abort in get_sampled_image_view_desc under
     // nvk_UpdateDescriptorSets: mediaanalysisd, Safari, wallpapers).
-    if (restart) for (id o in (NVMTLResSet *)part->resources) [(NVMTLResSet *)_resources addObject:o];
+    if (restart) {
+        NVMTLResSet *partSet = (NVMTLResSet *)part->resources;
+        for (id resItem in partSet) {
+            if ([resItem isKindOfClass:[NVMTLBuffer class]] && ![partSet nvmtlIsBufferWritten:resItem]) {
+                [(NVMTLResSet *)_resources addReadOnlyObject:resItem];
+            } else {
+                [(NVMTLResSet *)_resources addObject:resItem];
+            }
+        }
+    }
     if (restart && nvmtl_vk_cmd_begin(&_queue->_q, &_c)) {
         _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
             userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
@@ -1076,9 +1085,10 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(__unsafe_unretained NSSet
     if (!resources) return nil;
     static Class resSetClass;
     if (__builtin_expect(!resSetClass, 0)) resSetClass = [NVMTLResSet class];
+    NVMTLResSet *resSetView = nil;
     if (object_getClass(resources) == resSetClass) {
-        __unsafe_unretained NVMTLResSet *resSet = (NVMTLResSet *)resources;
-        if (!__atomic_load_n(&resSet->_hasCopyCandidate, __ATOMIC_ACQUIRE)) return nil;
+        resSetView = (NVMTLResSet *)resources;
+        if (!__atomic_load_n(&resSetView->_hasCopyCandidate, __ATOMIC_ACQUIRE)) return nil;
     }
     NSMutableSet<NVMTLBuffer *> *copies = nil;
     for (id resource in resources) {
@@ -1089,7 +1099,10 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(__unsafe_unretained NSSet
             continue;
         }
         NVMTLBuffer *buffer = nil;
-        if ([resource isKindOfClass:[NVMTLBuffer class]]) buffer = resource;
+        if ([resource isKindOfClass:[NVMTLBuffer class]]) {
+            if (writtenOnly && resSetView && ![resSetView nvmtlIsBufferWritten:resource]) continue;
+            buffer = resource;
+        }
         else if ([resource isKindOfClass:[NVMTLTexture class]]) {
             NVMTLTexture *texture = resource;
             if (writtenOnly && texture->_usage != MTLTextureUsageUnknown &&

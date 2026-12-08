@@ -38,10 +38,10 @@
 | `mesboot` | 启动 GPU 微控制器（MES、RLC）与 VCN 视频引擎，并把命令环交给 kext |
 | `phxwake_fast` / `phxwaked` | 开机与 S4 唤醒时以单进程快速初始化 GPU 与 VCN |
 | `phxctl`、`fwplan`、`regdump96` | 命令行辅助工具：与 kext 通信、规划固件加载、只读寄存器转储 |
-| `NVMTLDriver` | 将 Metal 转换为 Vulkan 的 Metal 用户态插件。PolyForm 非商业许可 |
-| `mesa-patches/` | 让 Mesa RADV 在 macOS 上基于 `PhxBringup` 运行的补丁 |
+| `NVMTLDriver` | 将 Metal 转换为 Vulkan 的用户态插件（内置 NullMoth v3.2 翻译器、双 Worker 着色器预编译、精确 CU 核心数上报与 321 槽位描述符数组支持）。PolyForm 非商业许可 |
+| `mesa-patches/` | 让 Mesa RADV 在 macOS 上基于 `PhxBringup` 运行的补丁集（`0001..0013`），包含跳过无用 `BO_HANDLES` 组装的提交优化 |
 | `vkshim` | 供 FFmpeg 使用的精简 Vulkan 加载器（`libvulkan.dylib`） |
-| `libvcnvt`、`StrixVCNDecoder`、`StrixVCNEncoder` | 通过 FFmpeg Vulkan Video 在 VCN 4.0.5 上实现 VideoToolbox 硬件解码与编码 |
+| `libvcnvt`、`StrixVCNDecoder`、`StrixVCNEncoder` | 通过 FFmpeg Vulkan Video 在 VCN 4.0.5 上实现 VideoToolbox 硬件解码（支持 B 帧解码序直出与全范围/视频范围 LUT 转换）与硬件编码 |
 | `ffmpeg-build/` | FFmpeg 8 动态库的构建脚本 |
 | `phxhdmi` | HDMI 链路训练、EDID 读取与热插拔守护进程（可选） |
 | `vcn_settle`、`icon_warmup` | 开机后预热视频解码器与桌面图标渲染的小工具 |
@@ -50,7 +50,7 @@
 
 | 项目 | 作用 |
 |---|---|
-| `phxboot.sh`（`local.phxboot`） | 开机初始化；若上次开机未完成，会自动回退可选阶段 |
+| `phxboot.sh`（`local.phxboot`） | 开机初始化、macOS OTA 更新后 `PhxGPU` 自动备份与恢复，以及上次开机未完成时的自动回退 |
 | `phxwake.sh`（`local.phxwake`） | S4 唤醒后重建 GPU，并重新应用 CPU 性能设置 |
 | `phxgcg.sh`（`local.phxgcg`） | 开机与唤醒后启用 GPU 时钟门控 |
 | `bringup5.sh`、`full.sh` | 较慢的分步初始化流程，作为回退方案 |
