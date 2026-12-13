@@ -2984,9 +2984,10 @@ static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
     return -1;
 }
 
-#define NVMTL_POOL_BLOCK (32u << 20)
-#define NVMTL_POOL_MAX   (4u << 20)
-#define NVMTL_POOL_KEEP  2
+#define NVMTL_POOL_BLOCK     (32u << 20)
+#define NVMTL_POOL_MIN_BLOCK (4u << 20)
+#define NVMTL_POOL_MAX       (4u << 20)
+#define NVMTL_POOL_KEEP      2
 static size_t g_bar1_bytes; static int g_bar1_off;
 static int bar1_on(void)
 {
@@ -3030,6 +3031,7 @@ static pthread_mutex_t g_bpark_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_buffer g_bpark[NVMTL_BUFPARK_N];
 static unsigned g_bpark_n;
 static uint64_t g_bpark_bytes;
+static int g_bpark_timer;
 static _Atomic uint64_t g_bpark_parked, g_bpark_reused, g_bpark_evicted, g_bpark_drained;
 static int bpark_on(void)
 {
@@ -3060,6 +3062,42 @@ static void bpark_free(nvk_buffer *b)
     // The park holds device-local memory, so draining it has to be visible to the gate.
     if (!b->map && !b->bar1) nvmtl_vk_budget_discharge(b->alloc);
     memset(b, 0, sizeof *b);
+}
+static void bpark_trim(void)
+{
+    if (g_state != 1) {
+        pthread_mutex_lock(&g_bpark_lock);
+        g_bpark_timer = 0;
+        pthread_mutex_unlock(&g_bpark_lock);
+        return;
+    }
+    nvk_buffer expired[NVMTL_BUFPARK_N];
+    unsigned expiredCount = 0u;
+    int left = 0;
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_mutex_lock(&g_bpark_lock);
+    unsigned writeIdx = 0u;
+    for (unsigned k = 0u; k < g_bpark_n; k++) {
+        if (nowNs >= g_bpark[k].parked_ns && nowNs - g_bpark[k].parked_ns >= NVMTL_BUFPARK_AGE_NS) {
+            g_bpark_bytes -= g_bpark[k].alloc;
+            expired[expiredCount++] = g_bpark[k];
+        } else {
+            g_bpark[writeIdx++] = g_bpark[k];
+        }
+    }
+    g_bpark_n = writeIdx;
+    left = (g_bpark_n > 0u);
+    if (!left) g_bpark_timer = 0;
+    pthread_mutex_unlock(&g_bpark_lock);
+    for (unsigned k = 0u; k < expiredCount; k++) bpark_free(&expired[k]);
+    if (expiredCount) {
+        atomic_fetch_add(&g_bpark_evicted, expiredCount);
+        bpark_census("aged");
+    }
+    if (left) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ bpark_trim(); });
+    }
 }
 static int bpark_take(size_t size, int host_visible, nvk_buffer *out)
 {
@@ -16198,12 +16236,21 @@ static void nvmtl_bpark_put_now(nvk_buffer *bufPtr)
     bufPtr->parked_ns = nowNs;
     g_bpark[g_bpark_n++] = *bufPtr;
     g_bpark_bytes += bufPtr->alloc;
+    int armTimer = 0;
+    if (!g_bpark_timer) {
+        g_bpark_timer = 1;
+        armTimer = 1;
+    }
     pthread_mutex_unlock(&g_bpark_lock);
     g_buf_gone++;
     memset(bufPtr, 0, sizeof *bufPtr);
     for (unsigned evIdx = 0u; evIdx < evictedCount; evIdx++) bpark_free(&evicted[evIdx]);
     if (evictedCount) atomic_fetch_add(&g_bpark_evicted, evictedCount);
     atomic_fetch_add(&g_bpark_parked, 1); bpark_census("park");
+    if (armTimer) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ bpark_trim(); });
+    }
 }
 
 void nvmtl_vk_buffer_retire(nvk_buffer *bufPtr)
@@ -19597,9 +19644,46 @@ static int pool_block_take(pool_block *blk, size_t len, size_t *off)
 // frame does not make and destroy a block every frame. NVMTL_NO_POOL_PREFAULT=1 turns all of this off.
 #define NVMTL_POOL_SPARE_LOW (16u << 20)
 #define NVMTL_POOL_EMPTY_AGE_NS 1000000000ull
+#define NVMTL_POOL_IDLE_AGE_NS 10000000000ull
 #define NVMTL_POOL_SPARE_MAXBLOCKS 16
 static _Atomic int g_pool_spare_pending;
 static _Atomic unsigned long long g_pool_prefaulted, g_pool_prefault_ns, g_pool_spares, g_pool_sync_blocks;
+static int g_pool_trim_timer;
+static int pool_is_windowserver(void)
+{
+    static int isWs = -1;
+    if (isWs < 0) {
+        const char *me = getprogname();
+        isWs = (me && strcmp(me, "WindowServer") == 0) ? 1 : 0;
+    }
+    return isWs;
+}
+static int pool_idle_trim_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NO_POOL_IDLE_TRIM");
+        on = !(e && e[0] == '1');
+        nvlog("buffer pool: adaptive block sizing & idle empty-block trim %s (NVMTL_NO_POOL_IDLE_TRIM=%s)",
+              on ? "ON (4->8->16->32 MiB ramp for non-WindowServer; empty blocks reclaimed after 10 s idle)"
+                 : "OFF (32 MiB fixed blocks, keep 2 forever)",
+              e ? e : "unset");
+    }
+    return on;
+}
+static size_t pool_next_block_size(uint32_t existingBlocks, size_t minLen)
+{
+    size_t sz = NVMTL_POOL_BLOCK;
+    if (!pool_is_windowserver() && pool_idle_trim_on()) {
+        if (existingBlocks == 0u) sz = NVMTL_POOL_MIN_BLOCK;
+        else if (existingBlocks == 1u) sz = NVMTL_POOL_MIN_BLOCK << 1;
+        else if (existingBlocks == 2u) sz = NVMTL_POOL_MIN_BLOCK << 2;
+        else sz = NVMTL_POOL_BLOCK;
+        while (sz < minLen && sz < NVMTL_POOL_BLOCK) sz <<= 1;
+        if (sz > NVMTL_POOL_BLOCK) sz = NVMTL_POOL_BLOCK;
+    }
+    return sz;
+}
 static int pool_prefault_on(void)
 {
     static int on = -1;
@@ -19615,7 +19699,18 @@ static dispatch_queue_t pool_prefault_q(void)
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
     return q;
 }
-static void pool_trim_locked(pool_block *blk);
+static pool_block *pool_trim_locked(pool_block *blk, int *armOut);
+static void pool_schedule_trim(void);
+static void pool_destroy_list(pool_block *dead)
+{
+    while (dead) {
+        pool_block *next = dead->next;
+        nvmtl_vk_heap_destroy(&dead->heap);
+        free(dead->fr);
+        free(dead);
+        dead = next;
+    }
+}
 static uint64_t pool_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void pool_prefault_async(pool_block *blk)
 {
@@ -19634,17 +19729,21 @@ static void pool_prefault_async(pool_block *blk)
         if (nvmtl_vk_log_census_on()) nvlog_census("buffer pool: block of %zu MiB faulted in off the calling thread in %.1f ms; %llu blocks faulted in (%.1f ms avg), %llu spares made ahead, %llu made on demand",
                      n >> 20, dt / 1e6, k, atomic_load(&g_pool_prefault_ns) / 1e6 / k, (unsigned long long)atomic_load(&g_pool_spares),
                      (unsigned long long)atomic_load(&g_pool_sync_blocks));
+        int arm = 0;
+        pool_block *dead = NULL;
         pthread_mutex_lock(&g_pool_lock);
         blk->busy = 0;
-        if (!blk->nlive) pool_trim_locked(blk);
+        if (!blk->nlive) dead = pool_trim_locked(blk, &arm);
         pthread_mutex_unlock(&g_pool_lock);
+        pool_destroy_list(dead);
+        if (arm) pool_schedule_trim();
     });
 }
-static void pool_make_spare(void)
+static void pool_make_spare(size_t spareSize)
 {
     dispatch_async(pool_prefault_q(), ^{
         pool_block *nb = calloc(1, sizeof *nb);
-        if (!nb || g_state != 1 || nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 1, &nb->heap)) { free(nb); atomic_store(&g_pool_spare_pending, 0); return; }
+        if (!nb || g_state != 1 || nvmtl_vk_heap_create(spareSize, 1, &nb->heap)) { free(nb); atomic_store(&g_pool_spare_pending, 0); return; }
         nb->busy = 1; nb->empty_at = pool_now();
         pthread_mutex_lock(&g_pool_lock);
         nb->next = g_pool; g_pool = nb; g_pool_blocks++;
@@ -19662,9 +19761,12 @@ static void pool_spare_check_locked(void)
 {
     size_t room = 0; uint32_t nb = 0;
     for (pool_block *p = g_pool; p; p = p->next) { nb++; const size_t tail = p->heap.size - p->used; if (tail > room) room = tail; }
-    if (room >= NVMTL_POOL_SPARE_LOW || nb >= NVMTL_POOL_SPARE_MAXBLOCKS) return;
+    if (!pool_is_windowserver() && pool_idle_trim_on() && nb < 2u) return;
+    const size_t spareLow = (pool_is_windowserver() || !pool_idle_trim_on()) ? NVMTL_POOL_SPARE_LOW : NVMTL_POOL_MIN_BLOCK;
+    if (room >= spareLow || nb >= NVMTL_POOL_SPARE_MAXBLOCKS) return;
     int expect = 0;
-    if (atomic_compare_exchange_strong(&g_pool_spare_pending, &expect, 1)) pool_make_spare();
+    if (atomic_compare_exchange_strong(&g_pool_spare_pending, &expect, 1))
+        pool_make_spare(pool_next_block_size(nb, 0u));
 }
 static void pool_block_give(pool_block *blk, size_t off, size_t len)
 {
@@ -19739,8 +19841,11 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
     pool_block *blk = *head; size_t off = 0; int got = 0;
     for (; blk; blk = blk->next) if (pool_block_take(blk, len, &off)) { got = 1; break; }
     if (!got) {
+        uint32_t existingBlocks = 0u;
+        for (pool_block *p = *head; p; p = p->next) existingBlocks++;
+        const size_t blkSize = vram ? NVMTL_VPOOL_BLOCK : pool_next_block_size(existingBlocks, len);
         pool_block *nb = calloc(1, sizeof *nb);
-        if (!nb || (vram ? vpool_heap_create(NVMTL_VPOOL_BLOCK, &nb->heap) : nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
+        if (!nb || (vram ? vpool_heap_create(blkSize, &nb->heap) : nvmtl_vk_heap_create(blkSize, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
         nb->vram = vram; nb->next = *head; *head = nb; g_pool_blocks++; if (vram) g_vpool_blocks++;
         const int zero_whole = nvmtl_heap_zero_all_on() || !nb->heap.map;
         if (zero_whole) {
@@ -19776,30 +19881,104 @@ static int pool_buffer_create(size_t size, nvk_buffer *out) { return pool_buffer
 static void pool_buffer_release(nvk_buffer *b)
 {
     pool_block *blk = (pool_block *)b->pool; if (!blk) return;
+    int arm = 0;
+    pool_block *dead = NULL;
     pthread_mutex_lock(&g_pool_lock);
     blk->nlive--; g_pool_live--; g_pool_bytes -= b->alloc;
     pool_block_give(blk, b->poff, b->alloc);
-    if (!blk->nlive) { blk->empty_at = pool_now(); pool_trim_locked(blk); }
+    if (!blk->nlive) { blk->empty_at = pool_now(); dead = pool_trim_locked(blk, &arm); }
     pthread_mutex_unlock(&g_pool_lock);
+    pool_destroy_list(dead);
+    if (arm) pool_schedule_trim();
     b->pool = NULL;
 }
-static void pool_trim_locked(pool_block *blk)
+static void pool_idle_trim(void)
 {
-    if (blk->nlive || blk->busy) return;
-    pool_block **head = pool_head(blk->vram);
-    uint32_t empties = 0; for (pool_block *p = *head; p; p = p->next) if (!p->nlive) empties++;
-    if (empties <= NVMTL_POOL_KEEP) return;
-    pool_block *victim = blk;
-    if (!blk->vram && pool_prefault_on()) {
-        const uint64_t now = pool_now(); victim = NULL;
-        for (pool_block *p = *head; p; p = p->next)
-            if (!p->nlive && !p->busy && now - p->empty_at >= NVMTL_POOL_EMPTY_AGE_NS && (!victim || p->empty_at < victim->empty_at)) victim = p;
-        if (!victim) return;
+    if (g_state != 1) {
+        pthread_mutex_lock(&g_pool_lock);
+        g_pool_trim_timer = 0;
+        pthread_mutex_unlock(&g_pool_lock);
+        return;
     }
-    pool_block **pp = head; while (*pp && *pp != victim) pp = &(*pp)->next;
-    if (*pp) { *pp = victim->next; const size_t hs = victim->heap.size; const int v = victim->vram;
-        nvmtl_vk_heap_destroy(&victim->heap); free(victim->fr); free(victim); g_pool_blocks--;
-        if (v == 1) { g_vpool_blocks--; g_bar1_bytes -= hs; } }
+    const uint64_t now = pool_now();
+    const int idleTrim = pool_idle_trim_on();
+    const uint32_t idleKeep = pool_is_windowserver() ? 1u : 0u;
+    pool_block *dead = NULL;
+    int pending = 0;
+    pthread_mutex_lock(&g_pool_lock);
+    for (int vram = 0; vram < 4; vram++) {
+        pool_block **head = pool_head(vram);
+        uint32_t empties = 0u;
+        for (pool_block *p = *head; p; p = p->next) if (!p->nlive) empties++;
+        if (!empties) continue;
+        pool_block **pp = head;
+        while (*pp) {
+            pool_block *p = *pp;
+            if (p->nlive) { pp = &p->next; continue; }
+            if (p->busy) { pending = 1; pp = &p->next; continue; }
+            const uint64_t age = now >= p->empty_at ? now - p->empty_at : 0ull;
+            const int evictExcess = (empties > NVMTL_POOL_KEEP) && (age >= NVMTL_POOL_EMPTY_AGE_NS);
+            const int evictIdle = idleTrim && (empties > idleKeep) && (age >= NVMTL_POOL_IDLE_AGE_NS);
+            if (evictExcess || evictIdle) {
+                *pp = p->next;
+                g_pool_blocks--;
+                if (vram == 1) { g_vpool_blocks--; g_bar1_bytes -= p->heap.size; }
+                empties--;
+                p->next = dead;
+                dead = p;
+                continue;
+            }
+            if (empties > NVMTL_POOL_KEEP || (idleTrim && empties > idleKeep)) pending = 1;
+            pp = &p->next;
+        }
+    }
+    if (!pending) g_pool_trim_timer = 0;
+    pthread_mutex_unlock(&g_pool_lock);
+    pool_destroy_list(dead);
+    if (pending) pool_schedule_trim();
+}
+static void pool_schedule_trim(void)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pool_idle_trim(); });
+}
+static pool_block *pool_trim_locked(pool_block *blk, int *armOut)
+{
+    if (blk->nlive || blk->busy) return NULL;
+    pool_block **head = pool_head(blk->vram);
+    uint32_t empties = 0u;
+    for (pool_block *p = *head; p; p = p->next) if (!p->nlive) empties++;
+    const int idleTrim = pool_idle_trim_on();
+    const uint32_t idleKeep = pool_is_windowserver() ? 1u : 0u;
+    pool_block *victim = NULL;
+    if (empties > NVMTL_POOL_KEEP) {
+        if (!blk->vram && pool_prefault_on()) {
+            const uint64_t now = pool_now();
+            for (pool_block *p = *head; p; p = p->next)
+                if (!p->nlive && !p->busy && now >= p->empty_at && now - p->empty_at >= NVMTL_POOL_EMPTY_AGE_NS
+                    && (!victim || p->empty_at < victim->empty_at)) victim = p;
+        } else {
+            victim = blk;
+        }
+    }
+    if (victim) {
+        pool_block **pp = head;
+        while (*pp && *pp != victim) pp = &(*pp)->next;
+        if (*pp) {
+            *pp = victim->next;
+            victim->next = NULL;
+            g_pool_blocks--;
+            if (victim->vram == 1) { g_vpool_blocks--; g_bar1_bytes -= victim->heap.size; }
+            empties--;
+        } else {
+            victim = NULL;
+        }
+    }
+    if ((empties > NVMTL_POOL_KEEP || (idleTrim && empties > idleKeep)) && !g_pool_trim_timer) {
+        g_pool_trim_timer = 1;
+        if (armOut) *armOut = 1;
+    }
+    return victim;
 }
 
 /* NVMTL_PRIVATE_POOL=1: private buffers of up to NVMTL_POOL_MAX bytes share VRAM blocks of NVMTL_POOL_BLOCK instead of
@@ -19827,8 +20006,11 @@ static pool_block *pool_take_vram(int vram, uint32_t bits, size_t reserved, size
     pool_block *blk = *pool_head(vram); int got = 0;
     for (; blk; blk = blk->next) if ((bits & (1u << blk->heap.memtype)) && pool_block_take(blk, reserved, off)) { got = 1; break; }
     if (!got) {
+        uint32_t existingBlocks = 0u;
+        for (pool_block *p = *pool_head(vram); p; p = p->next) existingBlocks++;
+        const size_t blkSize = pool_next_block_size(existingBlocks, reserved);
         pool_block *fresh = calloc(1, sizeof *fresh);
-        if (!fresh || nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 0, &fresh->heap)) { free(fresh); pthread_mutex_unlock(&g_pool_lock); return NULL; }
+        if (!fresh || nvmtl_vk_heap_create(blkSize, 0, &fresh->heap)) { free(fresh); pthread_mutex_unlock(&g_pool_lock); return NULL; }
         if (!(bits & (1u << fresh->heap.memtype)) || !pool_block_take(fresh, reserved, off)) {
             nvmtl_vk_heap_destroy(&fresh->heap); free(fresh); pthread_mutex_unlock(&g_pool_lock); return NULL; }
         fresh->vram = vram; fresh->next = *pool_head(vram); *pool_head(vram) = fresh; g_pool_blocks++; blk = fresh;
