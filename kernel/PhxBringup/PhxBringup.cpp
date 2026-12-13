@@ -23,6 +23,7 @@
 #include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/sched_prim.h>
 #include <mach/vm_param.h>
 #include <stddef.h>
@@ -56,10 +57,11 @@ __attribute__((used, section("__DATA,__mod_term_func,mod_term_funcs"))) static v
 }
 
 extern "C" int proc_selfpid(void);
+extern "C" void proc_name(int pid, char *buf, int size);
 extern "C" int cpu_number(void);
 extern "C" void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
 
-#define PHX_KEXT_BUILD 83u
+#define PHX_KEXT_BUILD 84u
 
 // One-shot capture, off by default. No MMIO writes or GPU packet changes.
 // State: 0 idle, 1 armed, 2 copying, 3 ready, 4 reading, 5 configuring.
@@ -424,6 +426,32 @@ static int phx_dvfs_auto_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_dvfs_status_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_dvfs_t2_wait_us_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_dvfs_t2_dw_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_mem_pageable_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_sleep_unwire_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_idle_unwire_sec_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_clients_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_mem_stats_sysctl SYSCTL_HANDLER_ARGS;
+
+// Build 84: pageable BO backing, background idle-client unwiring, and S4 sleep unwiring
+// bit 0 = host imports (the caller's own pageable pages, wired by prepare()), bit 1 = NO_CPU_ACCESS BOs of 64 KiB or more
+// (allocated pageable and unmapped, GPU-mapped snooped). CPU-visible BOs keep their wired kernel mapping (fences, IB dumps).
+static volatile int gMemPageableMask = 3;
+static volatile int gSleepUnwireEnable = 1;  // 1 = unwire eligible BOs in setPowerState(0) so S4 moves them to image2
+static volatile int gIdleUnwireSec = 30;     // > 0 = unwire non-WindowServer clients idle for N seconds (0 = off)
+static volatile SInt64 gCurUnwiredBos = 0;
+static volatile SInt64 gCurUnwiredBytes = 0;
+static volatile SInt64 gSleepUnwireBos = 0;
+static volatile SInt64 gSleepUnwireBytes = 0;
+static volatile SInt64 gSleepUnwireMs = 0;
+static volatile SInt64 gIdleUnwireClients = 0;
+static volatile SInt64 gIdleUnwireBos = 0;
+static volatile SInt64 gIdleUnwireBytes = 0;
+static volatile SInt64 gRewireClients = 0;
+static volatile SInt64 gRewireBos = 0;
+static volatile SInt64 gRewireRebinds = 0;
+static volatile SInt64 gRewireMs = 0;
+static volatile SInt64 gRewireFails = 0;
+static constexpr uint64_t kPageableMinBytes = 64ull << 10;
 static volatile int gBoostActive = 0;
 static int gGfxMinManual = 0;
 static int gBoostGfxMin = 1600;
@@ -618,6 +646,21 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_dvfs_t2_wait_us, CTLTYPE_INT | CTLFLAG_RW | CT
 SYSCTL_PROC(_debug, OID_AUTO, phx_dvfs_t2_dw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phx_dvfs_t2_dw_sysctl, "I",
             "build 83: tier 2 WindowServer dword EMA threshold (200..65536, default 2500)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_mem_pageable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phx_mem_pageable_sysctl, "I",
+            "build 84: pageable/unwire bitmask (bit0=host, bit1=noCpu>=64KiB, bit2=vis/gtt>64KiB, default 3)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_sleep_unwire, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phx_sleep_unwire_sysctl, "I",
+            "build 84: unwire pageable GPU BOs on system sleep so S4 moves them from image1 to image2 (default 1)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_idle_unwire_sec, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phx_idle_unwire_sec_sysctl, "I",
+            "build 84: seconds of GPU inactivity before unwiring background client BOs (0 = off, default 30)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_clients, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phx_clients_sysctl, "A",
+            "build 84: per-client GPU BO memory breakdown (wired vs unwired)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_mem_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phx_mem_stats_sysctl, "A",
+            "build 84: sleep/idle unwire and on-demand rewire statistics");
 static void phxPowerStart(void);
 static void phxPowerStop(void);
 static void phxPowerSetPaused(bool paused);
@@ -686,6 +729,8 @@ static bool vaCanonical(uint64_t va) {
     return top == 0 || top == 0x1FFFF;
 }
 
+class IOAccelPhxNativeClient;
+
 class PhxBringup : public IOService {
     OSDeclareDefaultStructors(PhxBringup)
 public:
@@ -722,6 +767,14 @@ public:
                __atomic_load_n(&suspended, __ATOMIC_ACQUIRE);
     }
     bool isSuspended() const { return __atomic_load_n(&suspended, __ATOMIC_ACQUIRE); }
+    void waitNotSuspended();
+    void runWakeWbinvd();
+    void registerClient(IOAccelPhxNativeClient *client);
+    void unregisterClient(IOAccelPhxNativeClient *client);
+    void unwireAllClients(bool isSleep);
+    void scheduleIdleReap();
+    int clientsDump(struct sysctl_req *req);
+    int memStatsDump(struct sysctl_req *req);
     void abortVcnResumeWait();
     // build 60: a GFX or compute submission has not signalled its fence yet (lock-free, as gpuRetiredGfxCompute)
     bool gpuBusyGfxCompute() const { return gpuRetiredGfxCompute() < __atomic_load_n(&gSeq, __ATOMIC_ACQUIRE); }
@@ -1013,11 +1066,18 @@ private:
     volatile bool suspended{false};
     volatile bool vcnSuspended{false};
     volatile bool wakeWbinvdPending{false};
-    void runWakeWbinvd();
     uint64_t retiredAtSleep{0};
     char resumeEvent{0};
     char vcnResumeEvent{0};
     volatile SInt32 sessionOpen{0};
+    IOLock *clientListLock{nullptr};
+    IOAccelPhxNativeClient *clientHead{nullptr};
+    uint32_t clientCount{0};
+    thread_call_t idleReapCall{nullptr};
+    volatile bool idleReapPaused{false};
+    volatile bool idleReapStopping{false};
+    static void idleReapEntry(thread_call_param_t p0, thread_call_param_t p1);
+    void idleReapTick();
 };
 
 OSDefineMetaClassAndStructors(PhxBringup, IOService)
@@ -1032,6 +1092,21 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
                             OSObject *target, void *reference) override;
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+    bool unwireForIdleOrSleep(bool isSleep, uint64_t nowAbs, uint64_t idleThresholdAbs, uint32_t *bosOut, uint64_t *bytesOut);
+    struct ClientMemSnap {
+        int pid;
+        char name[32];
+        uint64_t visBytes, hiBytes, gttBytes, hostBytes;
+        uint64_t wiredBytes, unwiredBytes;
+        uint32_t liveBos, unwiredBos;
+        uint64_t idleSec;
+        bool isWs, clientUnwired;
+    };
+    void snapshotMem(ClientMemSnap *out, uint64_t nowAbs);
+
+    IOAccelPhxNativeClient *nextClient{nullptr};
+    IOAccelPhxNativeClient *prevClient{nullptr};
+    bool registered{false};
 
 private:
     struct Bo {
@@ -1039,10 +1114,14 @@ private:
         uint64_t size;
         uint32_t domain;
         uint32_t bits;
-        uint8_t *kva;             // the kernel's view of the BO; NULL for host imports, which the kernel never reads
+        uint8_t *kva;             // the kernel's view of the BO; NULL for host imports or unmapped pageable BOs
         bool host;
         bool ro;                  // build 50: a host import wired read-only (GPU maps it without WRITE)
         bool noCpu;
+        bool pageable;            // build 84: backed by pageable pages (complete/prepare supported)
+        bool unwired;             // build 84: currently complete()'d (not wired in RAM)
+        bool needsRebind;         // build 84: physical pages may have moved; GPU PTEs must be rewritten via vmMap
+        bool rebindFailed;        // build 84: prepare() failed on rewire (e.g. unmapped host import); unmap PTEs
         uint32_t vaBusy;
     };
     struct Map {
@@ -1090,6 +1169,8 @@ private:
     void shrinkMapHi();
     void captureIb(uint64_t va, uint32_t dw, uint32_t depth, uint32_t parent);
     void freeAll();
+    bool rewireClientLocked(bool runWbinvdIfNoCpu);
+    IOReturn rewireSingleBoLocked(uint32_t h);
 
     PhxBringup *owner{nullptr};
     IOLock *lock{nullptr};
@@ -1114,6 +1195,13 @@ private:
     uint32_t gemVaActive{0};
     bool closing{false};
     char vaDoneEvent{0};
+    int clientPid{0};
+    char clientName[32]{};
+    bool isWindowServer{false};
+    uint64_t lastSubmitAbs{0};
+    bool clientUnwired{false};
+    bool unwireBusy{false};
+    char unwireEvent{0};
 };
 
 OSDefineMetaClassAndStructors(IOAccelPhxNativeClient, IOUserClient)
@@ -1182,10 +1270,15 @@ bool PhxBringup::start(IOService *provider) {
     for (uint32_t pipeIdx = 0; pipeIdx < kScanPipeCount; pipeIdx++)
         pipe[pipeIdx].lock = IOLockAlloc();
     carveLock = IOLockAlloc();
+    clientListLock = IOLockAlloc();
+    idleReapCall = thread_call_allocate(idleReapEntry, this);
     for (uint32_t i = 0; i < kMaxCtx; i++)
         vm[i].ptLock = IOLockAlloc();
     uint32_t dbg = 0;
     debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
+    int pageableArg = -1;
+    if (PE_parse_boot_argn("phxpageable", &pageableArg, sizeof(pageableArg)) && pageableArg >= 0 && pageableArg <= 7)
+        __atomic_store_n(&gMemPageableMask, pageableArg, __ATOMIC_RELEASE);
     int noextArg = 0;
     hdmiExtDisabled = PE_parse_boot_argn("-strixnoext", &noextArg, sizeof(noextArg)) != 0;
     bzero(&fHdmiState, sizeof(fHdmiState));
@@ -1278,8 +1371,10 @@ bool PhxBringup::start(IOService *provider) {
     PMinit();
     provider->joinPMtree(this);
     registerPowerDriver(this, kPowerStates, 2);
-    IOLog("PhxBringup: service up (mmio %s, bar0 %s %llu MiB, debug %d)\n", mmio ? "mapped" : "unmapped",
-          fbAper ? "mapped" : "unmapped", (unsigned long long)(fbAperLen >> 20), debug);
+    scheduleIdleReap();
+    IOLog("PhxBringup: service up (mmio %s, bar0 %s %llu MiB, debug %d, pageable 0x%x)\n", mmio ? "mapped" : "unmapped",
+          fbAper ? "mapped" : "unmapped", (unsigned long long)(fbAperLen >> 20), debug,
+          __atomic_load_n(&gMemPageableMask, __ATOMIC_ACQUIRE));
     registerService();
     return true;
 }
@@ -1345,7 +1440,12 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
             IOLockUnlock(hdmiLock);
         }
         setProperty("phx-hdmi-switching", false);
+        __atomic_store_n(&idleReapPaused, true, __ATOMIC_RELEASE);
+        if (idleReapCall)
+            thread_call_cancel(idleReapCall);
         phxPowerSetPaused(true);
+        if (__atomic_load_n(&gSleepUnwireEnable, __ATOMIC_ACQUIRE) != 0)
+            unwireAllClients(true);
     } else if (didSleep) {
         isSleeping = false;
         wakeWbinvdPending = true;
@@ -1355,6 +1455,8 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
             pci->setMemoryEnable(true);
         }
         phxPowerSetPaused(false);
+        __atomic_store_n(&idleReapPaused, false, __ATOMIC_RELEASE);
+        scheduleIdleReap();
         IOLog("PhxBringup: wake: %s (vcn=%d)\n",
               suspended ? "waiting for bring-up to re-adopt queues" : "nothing held",
               vcnSuspended ? 1 : 0);
@@ -1505,7 +1607,18 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_dvfs_status);
         sysctl_unregister_oid(&sysctl__debug_phx_dvfs_t2_wait_us);
         sysctl_unregister_oid(&sysctl__debug_phx_dvfs_t2_dw);
+        sysctl_unregister_oid(&sysctl__debug_phx_mem_pageable);
+        sysctl_unregister_oid(&sysctl__debug_phx_sleep_unwire);
+        sysctl_unregister_oid(&sysctl__debug_phx_idle_unwire_sec);
+        sysctl_unregister_oid(&sysctl__debug_phx_clients);
+        sysctl_unregister_oid(&sysctl__debug_phx_mem_stats);
         gSysctlUp = 0;
+    }
+    __atomic_store_n(&idleReapStopping, true, __ATOMIC_RELEASE);
+    if (idleReapCall) {
+        thread_call_cancel_wait(idleReapCall);
+        thread_call_free(idleReapCall);
+        idleReapCall = nullptr;
     }
     if (pipe[0].lock && pipe[1].lock && sdmaLock) {
         IOLockLock(pipe[0].lock);
@@ -1541,6 +1654,10 @@ void PhxBringup::stop(IOService *provider) {
     if (carveLock) {
         IOLockFree(carveLock);
         carveLock = nullptr;
+    }
+    if (clientListLock) {
+        IOLockFree(clientListLock);
+        clientListLock = nullptr;
     }
     if (sdmaLock) {
         IOLockFree(sdmaLock);
@@ -5530,6 +5647,11 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_dvfs_status);
         sysctl_register_oid(&sysctl__debug_phx_dvfs_t2_wait_us);
         sysctl_register_oid(&sysctl__debug_phx_dvfs_t2_dw);
+        sysctl_register_oid(&sysctl__debug_phx_mem_pageable);
+        sysctl_register_oid(&sysctl__debug_phx_sleep_unwire);
+        sysctl_register_oid(&sysctl__debug_phx_idle_unwire_sec);
+        sysctl_register_oid(&sysctl__debug_phx_clients);
+        sysctl_register_oid(&sysctl__debug_phx_mem_stats);
         phxPowerStart();
     }
     if (type != PHXN_UC_TYPE)
@@ -5550,6 +5672,251 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
     return kIOReturnSuccess;
 }
 
+// ---- Build 84: client registry, idle/sleep unwiring, and per-client memory accounting ----------------------
+
+void PhxBringup::waitNotSuspended() {
+    if (!__atomic_load_n(&suspended, __ATOMIC_ACQUIRE) || !gpuLock)
+        return;
+    IOLockLock(gpuLock);
+    while (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+        IOLockSleep(gpuLock, &resumeEvent, THREAD_UNINT);
+    IOLockUnlock(gpuLock);
+}
+
+void PhxBringup::registerClient(IOAccelPhxNativeClient *client) {
+    if (!client || !clientListLock)
+        return;
+    IOLockLock(clientListLock);
+    if (!client->registered) {
+        client->prevClient = nullptr;
+        client->nextClient = clientHead;
+        if (clientHead)
+            clientHead->prevClient = client;
+        clientHead = client;
+        client->registered = true;
+        clientCount++;
+    }
+    IOLockUnlock(clientListLock);
+}
+
+void PhxBringup::unregisterClient(IOAccelPhxNativeClient *client) {
+    if (!client || !clientListLock)
+        return;
+    IOLockLock(clientListLock);
+    if (client->registered) {
+        if (client->prevClient)
+            client->prevClient->nextClient = client->nextClient;
+        else
+            clientHead = client->nextClient;
+        if (client->nextClient)
+            client->nextClient->prevClient = client->prevClient;
+        client->prevClient = nullptr;
+        client->nextClient = nullptr;
+        client->registered = false;
+        if (clientCount > 0)
+            clientCount--;
+    }
+    IOLockUnlock(clientListLock);
+}
+
+void PhxBringup::scheduleIdleReap() {
+    if (!idleReapCall || __atomic_load_n(&idleReapStopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&idleReapPaused, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(idleReapCall, deadline);
+}
+
+void PhxBringup::idleReapEntry(thread_call_param_t p0, thread_call_param_t) {
+    if (PhxBringup *self = static_cast<PhxBringup *>(p0))
+        self->idleReapTick();
+}
+
+void PhxBringup::idleReapTick() {
+    if (__atomic_load_n(&idleReapStopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&idleReapPaused, __ATOMIC_ACQUIRE))
+        return;
+    if (!isSleeping && !isSuspended() && __atomic_load_n(&gIdleUnwireSec, __ATOMIC_ACQUIRE) > 0)
+        unwireAllClients(false);
+    scheduleIdleReap();
+}
+
+void PhxBringup::unwireAllClients(bool isSleep) {
+    if (!clientListLock)
+        return;
+    const uint64_t t0 = mach_absolute_time();
+    uint64_t idleThresholdAbs = 0;
+    if (!isSleep) {
+        const int idleSec = __atomic_load_n(&gIdleUnwireSec, __ATOMIC_ACQUIRE);
+        if (idleSec <= 0)
+            return;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(idleSec) * 1000000000ull, &idleThresholdAbs);
+    }
+
+    static constexpr uint32_t kMaxSnap = 256u;
+    IOAccelPhxNativeClient **snap = static_cast<IOAccelPhxNativeClient **>(
+        IOMalloc(sizeof(IOAccelPhxNativeClient *) * kMaxSnap));
+    if (!snap)
+        return;
+    uint32_t n = 0;
+    IOLockLock(clientListLock);
+    for (IOAccelPhxNativeClient *c = clientHead; c && n < kMaxSnap; c = c->nextClient) {
+        c->retain();
+        snap[n++] = c;
+    }
+    IOLockUnlock(clientListLock);
+
+    uint32_t totalClients = 0;
+    uint32_t totalBos = 0;
+    uint64_t totalBytes = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t cBos = 0;
+        uint64_t cBytes = 0;
+        if (snap[i]->unwireForIdleOrSleep(isSleep, t0, idleThresholdAbs, &cBos, &cBytes) && cBos > 0) {
+            totalClients++;
+            totalBos += cBos;
+            totalBytes += cBytes;
+        }
+        snap[i]->release();
+    }
+    IOFree(snap, sizeof(IOAccelPhxNativeClient *) * kMaxSnap);
+
+    if (totalBos > 0) {
+        uint64_t dtNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dtNs);
+        const uint64_t dtMs = dtNs / 1000000ull;
+        if (isSleep) {
+            OSAddAtomic64(static_cast<SInt64>(totalBos), &gSleepUnwireBos);
+            OSAddAtomic64(static_cast<SInt64>(totalBytes), &gSleepUnwireBytes);
+            __atomic_store_n(&gSleepUnwireMs, static_cast<SInt64>(dtMs), __ATOMIC_RELEASE);
+            IOLog("PhxBringup: sleep: unwired %u BOs (%llu MiB) across %u client(s) in %llu ms\n",
+                  totalBos, static_cast<unsigned long long>(totalBytes >> 20), totalClients,
+                  static_cast<unsigned long long>(dtMs));
+        } else {
+            OSAddAtomic64(static_cast<SInt64>(totalClients), &gIdleUnwireClients);
+            OSAddAtomic64(static_cast<SInt64>(totalBos), &gIdleUnwireBos);
+            OSAddAtomic64(static_cast<SInt64>(totalBytes), &gIdleUnwireBytes);
+            IOLog("PhxBringup: idle: unwired %u BOs (%llu MiB) across %u idle client(s) in %llu ms\n",
+                  totalBos, static_cast<unsigned long long>(totalBytes >> 20), totalClients,
+                  static_cast<unsigned long long>(dtMs));
+        }
+    }
+}
+
+int PhxBringup::clientsDump(struct sysctl_req *req) {
+    if (!clientListLock) {
+        const char msg[] = "offline";
+        return SYSCTL_OUT(req, msg, sizeof(msg));
+    }
+    static constexpr uint32_t kMaxSnap = 128u;
+    IOAccelPhxNativeClient **snap = static_cast<IOAccelPhxNativeClient **>(
+        IOMalloc(sizeof(IOAccelPhxNativeClient *) * kMaxSnap));
+    static constexpr size_t kBufCap = 8192u;
+    char *buf = static_cast<char *>(IOMalloc(kBufCap));
+    if (!snap || !buf) {
+        if (snap) IOFree(snap, sizeof(IOAccelPhxNativeClient *) * kMaxSnap);
+        if (buf) IOFree(buf, kBufCap);
+        return ENOMEM;
+    }
+    uint32_t n = 0;
+    IOLockLock(clientListLock);
+    for (IOAccelPhxNativeClient *c = clientHead; c && n < kMaxSnap; c = c->nextClient) {
+        c->retain();
+        snap[n++] = c;
+    }
+    IOLockUnlock(clientListLock);
+
+    const uint64_t nowAbs = mach_absolute_time();
+    uint64_t sumWired = 0, sumUnwired = 0, sumVis = 0, sumHi = 0, sumGtt = 0, sumHost = 0;
+    size_t pos = 0;
+    auto appendf = [&](const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+        if (pos >= kBufCap - 1)
+            return;
+        va_list ap;
+        va_start(ap, fmt);
+        const int w = vsnprintf(buf + pos, kBufCap - pos, fmt, ap);
+        va_end(ap);
+        if (w > 0)
+            pos += (static_cast<size_t>(w) < kBufCap - pos) ? static_cast<size_t>(w) : (kBufCap - pos - 1);
+    };
+
+    IOAccelPhxNativeClient::ClientMemSnap *memSnaps = static_cast<IOAccelPhxNativeClient::ClientMemSnap *>(
+        IOMalloc(sizeof(IOAccelPhxNativeClient::ClientMemSnap) * (n ? n : 1u)));
+    if (memSnaps) {
+        for (uint32_t i = 0; i < n; i++) {
+            snap[i]->snapshotMem(&memSnaps[i], nowAbs);
+            sumWired += memSnaps[i].wiredBytes;
+            sumUnwired += memSnaps[i].unwiredBytes;
+            sumVis += memSnaps[i].visBytes;
+            sumHi += memSnaps[i].hiBytes;
+            sumGtt += memSnaps[i].gttBytes;
+            sumHost += memSnaps[i].hostBytes;
+        }
+        appendf("build=%u clients=%u wired=%lluMB unwired=%lluMB (vis=%llu hi=%llu gtt=%llu host=%llu)",
+                PHX_KEXT_BUILD, n,
+                static_cast<unsigned long long>(sumWired >> 20),
+                static_cast<unsigned long long>(sumUnwired >> 20),
+                static_cast<unsigned long long>(sumVis >> 20),
+                static_cast<unsigned long long>(sumHi >> 20),
+                static_cast<unsigned long long>(sumGtt >> 20),
+                static_cast<unsigned long long>(sumHost >> 20));
+        for (uint32_t i = 0; i < n; i++) {
+            const auto &m = memSnaps[i];
+            if (m.wiredBytes + m.unwiredBytes == 0)
+                continue;
+            appendf("\n  pid=%d %-18s wired=%4lluMB unwired=%4lluMB (vis=%llu hi=%llu gtt=%llu host=%llu) bos=%u/%u idle=%llus%s",
+                    m.pid, m.name[0] ? m.name : "?",
+                    static_cast<unsigned long long>(m.wiredBytes >> 20),
+                    static_cast<unsigned long long>(m.unwiredBytes >> 20),
+                    static_cast<unsigned long long>(m.visBytes >> 20),
+                    static_cast<unsigned long long>(m.hiBytes >> 20),
+                    static_cast<unsigned long long>(m.gttBytes >> 20),
+                    static_cast<unsigned long long>(m.hostBytes >> 20),
+                    m.unwiredBos, m.liveBos,
+                    static_cast<unsigned long long>(m.idleSec),
+                    m.clientUnwired ? " [UNWIRED]" : (m.isWs ? " [WS]" : ""));
+        }
+        IOFree(memSnaps, sizeof(IOAccelPhxNativeClient::ClientMemSnap) * (n ? n : 1u));
+    }
+    for (uint32_t i = 0; i < n; i++)
+        snap[i]->release();
+    IOFree(snap, sizeof(IOAccelPhxNativeClient *) * kMaxSnap);
+    buf[pos] = '\0';
+    const int rc = SYSCTL_OUT(req, buf, pos + 1);
+    IOFree(buf, kBufCap);
+    return rc;
+}
+
+int PhxBringup::memStatsDump(struct sysctl_req *req) {
+    char outBuf[384];
+    const int n = snprintf(
+        outBuf, sizeof(outBuf),
+        "build=%u mask=0x%x sleep_en=%d idle_sec=%d cur_unwired=%lld(%lluMB) "
+        "sleep_unwire=%lld(%lluMB,%lldms) idle_unwire=%lldcli/%lldbo(%lluMB) "
+        "rewire=%lldcli/%lldbo/%lldmaps(%lldms,fails=%lld)",
+        PHX_KEXT_BUILD,
+        __atomic_load_n(&gMemPageableMask, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gSleepUnwireEnable, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gIdleUnwireSec, __ATOMIC_ACQUIRE),
+        static_cast<long long>(__atomic_load_n(&gCurUnwiredBos, __ATOMIC_ACQUIRE)),
+        static_cast<unsigned long long>(__atomic_load_n(&gCurUnwiredBytes, __ATOMIC_ACQUIRE) >> 20),
+        static_cast<long long>(__atomic_load_n(&gSleepUnwireBos, __ATOMIC_ACQUIRE)),
+        static_cast<unsigned long long>(__atomic_load_n(&gSleepUnwireBytes, __ATOMIC_ACQUIRE) >> 20),
+        static_cast<long long>(__atomic_load_n(&gSleepUnwireMs, __ATOMIC_ACQUIRE)),
+        static_cast<long long>(__atomic_load_n(&gIdleUnwireClients, __ATOMIC_ACQUIRE)),
+        static_cast<long long>(__atomic_load_n(&gIdleUnwireBos, __ATOMIC_ACQUIRE)),
+        static_cast<unsigned long long>(__atomic_load_n(&gIdleUnwireBytes, __ATOMIC_ACQUIRE) >> 20),
+        static_cast<long long>(__atomic_load_n(&gRewireClients, __ATOMIC_ACQUIRE)),
+        static_cast<long long>(__atomic_load_n(&gRewireBos, __ATOMIC_ACQUIRE)),
+        static_cast<long long>(__atomic_load_n(&gRewireRebinds, __ATOMIC_ACQUIRE)),
+        static_cast<long long>(__atomic_load_n(&gRewireMs, __ATOMIC_ACQUIRE)),
+        static_cast<long long>(__atomic_load_n(&gRewireFails, __ATOMIC_ACQUIRE)));
+    const size_t outLen = (n > 0 && static_cast<size_t>(n) < sizeof(outBuf)) ? static_cast<size_t>(n) : (sizeof(outBuf) - 1u);
+    outBuf[outLen] = '\0';
+    return SYSCTL_OUT(req, outBuf, outLen + 1u);
+}
+
 // ---- user client ----------------------------------------------------------------------------------------
 
 bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, UInt32 type) {
@@ -5563,6 +5930,11 @@ bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, U
     mapHi = 0;
     invalidateIbMru();
     freeBoHint = 1;
+    clientPid = proc_selfpid();
+    bzero(clientName, sizeof(clientName));
+    proc_name(clientPid, clientName, sizeof(clientName));
+    isWindowServer = (strcmp(clientName, "WindowServer") == 0);
+    lastSubmitAbs = mach_absolute_time();
     return lock && bos && maps;
 }
 
@@ -5573,7 +5945,10 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     // E9: several processes at once, each in its own GPUVM context (vmidAlloc); the first one still marks the session
     if (owner->claimSession())
         sessionClaimed = true;
-    return IOUserClient::start(provider);
+    if (!IOUserClient::start(provider))
+        return false;
+    owner->registerClient(this);
+    return true;
 }
 
 void IOAccelPhxNativeClient::freeAll() {
@@ -5587,11 +5962,15 @@ void IOAccelPhxNativeClient::freeAll() {
 }
 
 IOReturn IOAccelPhxNativeClient::clientClose() {
+    if (owner)
+        owner->unregisterClient(this);
     // build 55: the GPU first (wait past lastSeq, clear the tables, flush), the memory after; free() already did it this way
     // Under `lock` (order lock -> gpuLock, as in GemVa/Submit), so no other thread of the client submits in between.
     if (lock)
         IOLockLock(lock);
     closing = true;
+    while (lock && unwireBusy)
+        IOLockSleep(lock, &unwireEvent, THREAD_UNINT);
     while (lock && gemVaActive > 0)
         IOLockSleep(lock, &vaDoneEvent, THREAD_UNINT);
     if (vmid && owner) {
@@ -5610,6 +5989,8 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 }
 
 void IOAccelPhxNativeClient::free() {
+    if (owner)
+        owner->unregisterClient(this);
     if (vmid && owner) {
         owner->vmidFree(vmid, lastSeq);
         vmid = 0;
@@ -5660,6 +6041,12 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
                                                 IOExternalMethodDispatch *, OSObject *, void *) {
     if (selector == PHXN_SEL_WAITSEQ)
         return doWaitSeq(a);
+    if (selector == PHXN_SEL_DBG_ADOPTQ)
+        return hello ? doDbgAdoptQueue(a) : kIOReturnNotReady;
+    if (selector == PHXN_SEL_DBG_ADOPTVCN)
+        return hello ? doDbgAdoptVcn(a) : kIOReturnNotReady;
+    if (selector == PHXN_SEL_SUBMIT && owner && owner->isSuspended())
+        owner->waitNotSuspended();
     // Build 49: BO create/free/import take `lock` only around the BO table. Their memory work (allocating and zeroing
     // a buffer, wiring or unwiring a client's pages, freeing a large buffer) ran under it, 1-6 ms at a time, and every
     // other call of the same process queued behind it: WindowServer's frame submit waited for another of its threads'
@@ -5856,20 +6243,51 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     // (XNU allocates an alignment above the page size with kmem_alloc_contig): once memory was fragmented, every
     // buffer of 8 MiB or more failed after a 400 ms search, and each Metal app spent ~0.8 s at launch (2026-10-21).
     (void)align;
-    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
+    const int memMask = __atomic_load_n(&gMemPageableMask, __ATOMIC_ACQUIRE);
+    const bool wantPageable = useNc ? ((memMask & 2) != 0 && size >= kPageableMinBytes)
+                                    : ((memMask & 4) != 0 && size > kPageableMinBytes);
+    IOBufferMemoryDescriptor *md = nullptr;
     uint8_t *bufPtr = nullptr;
-    if (md) {
-        bufPtr = static_cast<uint8_t *>(md->getBytesNoCopy());
-        if (bufPtr) {
-            bzero(bufPtr, size);
-            if (useNc) {
-                for (uint64_t flushOff = 0; flushOff < size; flushOff += 64u)
-                    flushLineOpt(bufPtr + flushOff);
-                __asm__ __volatile__("mfence" ::: "memory");
+    bool isPageable = false;
+    if (wantPageable) {
+        md = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, kIODirectionInOut | kIOMemoryPageable, size, PAGE_SIZE);
+        if (md) {
+            if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+                md->release();
+                md = nullptr;
+            } else {
+                isPageable = true;
+                if (useNc) {
+                    IOMemoryMap *tmpMap = md->map();
+                    if (tmpMap) {
+                        const uint8_t *p = reinterpret_cast<const uint8_t *>(tmpMap->getVirtualAddress());
+                        if (p) {
+                            for (uint64_t flushOff = 0; flushOff < size; flushOff += 64u)
+                                flushLineOpt(p + flushOff);
+                            __asm__ __volatile__("mfence" ::: "memory");
+                        }
+                        tmpMap->release();
+                    } else {
+                        mp_rendezvous_no_intrs(phxWbinvdCb, nullptr);
+                    }
+                }
             }
-        } else {
-            useNc = false;
+        }
+    } else {
+        md = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
+        if (md) {
+            bufPtr = static_cast<uint8_t *>(md->getBytesNoCopy());
+            if (bufPtr) {
+                bzero(bufPtr, size);
+                if (useNc) {
+                    for (uint64_t flushOff = 0; flushOff < size; flushOff += 64u)
+                        flushLineOpt(bufPtr + flushOff);
+                    __asm__ __volatile__("mfence" ::: "memory");
+                }
+            } else {
+                useNc = false;
+            }
         }
     }
 
@@ -5877,8 +6295,11 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     if (closing) {
         *pool -= size;
         IOLockUnlock(lock);
-        if (md)
+        if (md) {
+            if (isPageable)
+                md->complete();
             md->release();
+        }
         return kIOReturnNotOpen;
     }
     if (!md) {
@@ -5892,13 +6313,16 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     if (boHandle == 0) {
         *pool -= size;
         IOLockUnlock(lock);
+        if (isPageable)
+            md->complete();
         md->release();
         afFail(kAfBoSlots, size, 0, 0, 0);
         return kIOReturnNoResources;
     }
     afPeak(5, boHandle);
     afPeak(pool == &visUsed ? 0 : pool == &hiUsed ? 1 : 2, *pool);
-    bos[boHandle] = Bo{md, size, domain, bits, useNc ? nullptr : bufPtr, false, false, useNc, 0};
+    bos[boHandle] = Bo{md, size, domain, bits, (useNc || isPageable) ? nullptr : bufPtr, false, false, useNc,
+                       isPageable, false, false, false, 0};
     if (useNc) {
         OSAddAtomic64(1, &gBoNcAllocs);
         OSAddAtomic64(1, &gBoNcLive);
@@ -6011,7 +6435,11 @@ void IOAccelPhxNativeClient::boRelease(Bo &b) {
         OSAddAtomic64(-1, &gBoNcLive);
         OSAddAtomic64(-static_cast<SInt64>(b.size), &gBoNcBytes);
     }
-    if (b.host)
+    if (b.unwired) {
+        OSAddAtomic64(-1, &gCurUnwiredBos);
+        OSAddAtomic64(-static_cast<SInt64>(b.size), &gCurUnwiredBytes);
+    }
+    if (b.pageable && !b.unwired)
         b.md->complete();
     b.md->release();
     b = Bo{};
@@ -6080,7 +6508,7 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     }
     afPeak(5, boHandle);
     afPeak(3, hostUsed);
-    bos[boHandle] = Bo{md, size, 2, 0, nullptr, true, ro, false, 0};
+    bos[boHandle] = Bo{md, size, 2, 0, nullptr, true, ro, false, true, false, false, false, 0};
     IOLockUnlock(lock);
     a->scalarOutput[0] = boHandle;
     a->scalarOutput[1] = size;
@@ -6127,6 +6555,14 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
             if (!b) {
                 IOLockUnlock(lock);
                 return kIOReturnNotFound;
+            }
+            if (b->unwired) {
+                const IOReturn rw = rewireSingleBoLocked(v->handle);
+                if (rw != kIOReturnSuccess) {
+                    IOLockUnlock(lock);
+                    return rw;
+                }
+                continue;
             }
             if (v->offset_in_bo + v->map_size > b->size) {
                 IOLockUnlock(lock);
@@ -6468,6 +6904,19 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     if (h.ctx_id == 0 || h.ctx_id > PHXN_MAX_CTX || !ctx[h.ctx_id])
         return kIOReturnNotFound;
 
+    lastSubmitAbs = mach_absolute_time();
+    while (owner && owner->isSuspended()) {
+        IOLockUnlock(lock);
+        owner->waitNotSuspended();
+        IOLockLock(lock);
+        if (closing)
+            return kIOReturnNotOpen;
+    }
+    if (unwireBusy || clientUnwired) {
+        if (!rewireClientLocked(true) || closing)
+            return kIOReturnNotOpen;
+    }
+
     uint32_t ip0 = 0;
     for (uint32_t i = 0; i < h.num_ibs; i++) {
         phxn_cs_ib ib;
@@ -6499,7 +6948,8 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         fb = findBo(h.fence_handle);
         if (!fb)
             return kIOReturnNotFound;
-        if (!fb->kva || (h.fence_offset & 7) || static_cast<uint64_t>(h.fence_offset) + 8 > fb->size)
+        if ((!fb->kva && (!fb->pageable || fb->host || fb->unwired)) || (h.fence_offset & 7) ||
+            static_cast<uint64_t>(h.fence_offset) + 8 > fb->size)
             return kIOReturnBadArgument;   // the kernel writes the fence: not into a host import
     } else if (h.fence_handle || h.fence_offset) {
         return kIOReturnBadArgument;
@@ -6581,10 +7031,356 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     }
     // E1: no GPU behind the call; the submission retires at once, as in the mock.
     const uint64_t seq = ++emitted;
-    if (fb)
-        bcopy(&seq, fb->kva + h.fence_offset, sizeof(seq));
+    if (fb) {
+        if (fb->kva)
+            bcopy(&seq, fb->kva + h.fence_offset, sizeof(seq));
+        else if (fb->pageable && !fb->host && !fb->unwired)
+            fb->md->writeBytes(h.fence_offset, &seq, sizeof(seq));
+    }
     a->scalarOutput[0] = seq;
     return kIOReturnSuccess;
+}
+
+bool IOAccelPhxNativeClient::unwireForIdleOrSleep(bool isSleep, uint64_t nowAbs, uint64_t idleThresholdAbs,
+                                                  uint32_t *bosOut, uint64_t *bytesOut) {
+    if (bosOut) *bosOut = 0;
+    if (bytesOut) *bytesOut = 0;
+    if (!lock || !bos || !owner)
+        return false;
+    if (isSleep) {
+        if (!IOLockTryLock(lock))
+            return false;
+    } else {
+        IOLockLock(lock);
+    }
+    if (closing || unwireBusy) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    if (!isSleep) {
+        if (isWindowServer || gemVaActive > 0) {
+            IOLockUnlock(lock);
+            return false;
+        }
+        if (nowAbs <= lastSubmitAbs || nowAbs - lastSubmitAbs < idleThresholdAbs) {
+            IOLockUnlock(lock);
+            return false;
+        }
+        if (vmid && !owner->clientSeqDone(vmid, lastSeq)) {
+            IOLockUnlock(lock);
+            return false;
+        }
+    }
+
+    const int mask = __atomic_load_n(&gMemPageableMask, __ATOMIC_ACQUIRE);
+    unwireBusy = true;
+    uint32_t unwiredBos = 0;
+    uint64_t unwiredBytes = 0;
+    for (uint32_t h = 1; h < PHXN_MAX_BOS && !closing; h++) {
+        Bo *b = findBo(h);
+        if (!b || !b->pageable || b->unwired || b->vaBusy > 0)
+            continue;
+        if (b->host) {
+            if ((mask & 1) == 0) continue;
+        } else if (b->noCpu) {
+            if ((mask & 2) == 0) continue;
+        } else {
+            if ((mask & 4) == 0) continue;
+        }
+
+        // For idle unwiring while the GPU is awake, clear this BO's GPU PTEs before releasing page wiring.
+        if (!isSleep && vmid != 0) {
+            bool mapBusy = false;
+            struct UnmapRange { uint64_t va, size; };
+            UnmapRange batch[16];
+            int nbatch = 0;
+            for (int mapIdx = 0; mapIdx < mapHi; mapIdx++) {
+                if (maps[mapIdx].used && maps[mapIdx].handle == h) {
+                    if (maps[mapIdx].busy) {
+                        mapBusy = true;
+                        break;
+                    }
+                    if (nbatch < 16)
+                        batch[nbatch++] = UnmapRange{maps[mapIdx].va, maps[mapIdx].size};
+                }
+            }
+            if (mapBusy)
+                continue;
+            if (nbatch > 0) {
+                const uint32_t curVmid = vmid;
+                b->vaBusy++;
+                gemVaActive++;
+                IOLockUnlock(lock);
+                for (int k = 0; k < nbatch; k++)
+                    owner->vmUnmap(curVmid, batch[k].va, batch[k].size);
+                IOLockLock(lock);
+                gemVaActive--;
+                Bo *bCheck = findBo(h);
+                if (bCheck && bCheck->vaBusy)
+                    bCheck->vaBusy--;
+                IOLockWakeup(lock, &vaDoneEvent, false);
+                if (closing || !bCheck || bCheck->unwired || bCheck->vaBusy > 0)
+                    continue;
+                b = bCheck;
+            }
+        }
+
+        IOMemoryDescriptor *md = b->md;
+        const uint64_t boSize = b->size;
+        b->unwired = true;
+        b->needsRebind = true;
+        b->rebindFailed = false;
+        b->vaBusy++;
+        clientUnwired = true;
+        md->retain();
+        IOLockUnlock(lock);
+
+        md->complete();
+
+        IOLockLock(lock);
+        Bo *b2 = findBo(h);
+        if (b2 && b2->vaBusy)
+            b2->vaBusy--;
+        IOLockWakeup(lock, &vaDoneEvent, false);
+        md->release();
+
+        unwiredBos++;
+        unwiredBytes += boSize;
+        OSAddAtomic64(1, &gCurUnwiredBos);
+        OSAddAtomic64(static_cast<SInt64>(boSize), &gCurUnwiredBytes);
+    }
+
+    unwireBusy = false;
+    IOLockWakeup(lock, &unwireEvent, false);
+    IOLockUnlock(lock);
+    if (bosOut) *bosOut = unwiredBos;
+    if (bytesOut) *bytesOut = unwiredBytes;
+    return unwiredBos > 0;
+}
+
+IOReturn IOAccelPhxNativeClient::rewireSingleBoLocked(uint32_t h) {
+    while (unwireBusy && !closing)
+        IOLockSleep(lock, &unwireEvent, THREAD_UNINT);
+    if (closing)
+        return kIOReturnNotOpen;
+    Bo *b = findBo(h);
+    if (!b)
+        return kIOReturnNotFound;
+    if (!b->unwired)
+        return kIOReturnSuccess;
+    while (b->vaBusy > 0 && !closing) {
+        IOLockSleep(lock, &vaDoneEvent, THREAD_UNINT);
+        b = findBo(h);
+        if (!b)
+            return kIOReturnNotFound;
+        if (!b->unwired)
+            return kIOReturnSuccess;
+    }
+    if (closing)
+        return kIOReturnNotOpen;
+    IOMemoryDescriptor *md = b->md;
+    const uint64_t boSize = b->size;
+    const bool isNoCpu = b->noCpu;
+    b->vaBusy++;
+    md->retain();
+    IOLockUnlock(lock);
+
+    const IOReturn pr = md->prepare();
+    if (pr == kIOReturnSuccess && isNoCpu && owner)
+        owner->runWakeWbinvd();
+
+    IOLockLock(lock);
+    Bo *b2 = findBo(h);
+    if (b2) {
+        if (pr == kIOReturnSuccess) {
+            b2->unwired = false;
+            b2->needsRebind = true;
+            b2->rebindFailed = false;
+            OSAddAtomic64(-1, &gCurUnwiredBos);
+            OSAddAtomic64(-static_cast<SInt64>(boSize), &gCurUnwiredBytes);
+            OSAddAtomic64(1, &gRewireBos);
+        } else {
+            OSAddAtomic64(1, &gRewireFails);
+        }
+        if (b2->vaBusy)
+            b2->vaBusy--;
+    }
+    IOLockWakeup(lock, &vaDoneEvent, false);
+    md->release();
+    return pr;
+}
+
+bool IOAccelPhxNativeClient::rewireClientLocked(bool runWbinvdIfNoCpu) {
+    while (unwireBusy && !closing)
+        IOLockSleep(lock, &unwireEvent, THREAD_UNINT);
+    if (closing)
+        return false;
+    if (!clientUnwired)
+        return true;
+
+    const uint64_t t0 = mach_absolute_time();
+    unwireBusy = true;
+    bool hadNoCpu = false;
+    uint32_t rewiredBos = 0;
+    uint32_t rebinds = 0;
+
+    // Pass 1: re-wire all unwired BOs
+    for (uint32_t h = 1; h < PHXN_MAX_BOS && !closing; h++) {
+        Bo *b = findBo(h);
+        if (!b || !b->unwired)
+            continue;
+        while (b->vaBusy > 0 && !closing) {
+            IOLockSleep(lock, &vaDoneEvent, THREAD_UNINT);
+            b = findBo(h);
+            if (!b || !b->unwired)
+                break;
+        }
+        if (closing || !b || !b->unwired)
+            continue;
+        IOMemoryDescriptor *md = b->md;
+        const uint64_t boSize = b->size;
+        const bool isNoCpu = b->noCpu;
+        b->vaBusy++;
+        md->retain();
+        IOLockUnlock(lock);
+
+        const IOReturn pr = md->prepare();
+
+        IOLockLock(lock);
+        Bo *b2 = findBo(h);
+        if (b2) {
+            if (pr == kIOReturnSuccess) {
+                b2->unwired = false;
+                b2->needsRebind = true;
+                b2->rebindFailed = false;
+                OSAddAtomic64(-1, &gCurUnwiredBos);
+                OSAddAtomic64(-static_cast<SInt64>(boSize), &gCurUnwiredBytes);
+                if (isNoCpu)
+                    hadNoCpu = true;
+                rewiredBos++;
+            } else {
+                b2->needsRebind = false;
+                b2->rebindFailed = true;
+                OSAddAtomic64(1, &gRewireFails);
+            }
+            if (b2->vaBusy)
+                b2->vaBusy--;
+        }
+        IOLockWakeup(lock, &vaDoneEvent, false);
+        md->release();
+    }
+
+    // Pass 2: refresh GPU PTEs for every mapped range whose backing pages may have moved
+    if (vmid != 0 && !closing) {
+        for (int mapIdx = 0; mapIdx < mapHi && !closing; mapIdx++) {
+            if (!maps[mapIdx].used)
+                continue;
+            while (maps[mapIdx].used && maps[mapIdx].busy && !closing)
+                IOLockSleep(lock, &vaDoneEvent, THREAD_UNINT);
+            if (closing || !maps[mapIdx].used)
+                continue;
+            const uint32_t h = maps[mapIdx].handle;
+            Bo *b = findBo(h);
+            if (!b || (!b->needsRebind && !b->rebindFailed))
+                continue;
+            const uint32_t curVmid = vmid;
+            const uint64_t va = maps[mapIdx].va;
+            const uint64_t sz = maps[mapIdx].size;
+            const uint64_t off = maps[mapIdx].off;
+            const uint32_t flags = maps[mapIdx].flags;
+            if (b->rebindFailed) {
+                maps[mapIdx].busy = true;
+                gemVaActive++;
+                IOLockUnlock(lock);
+                owner->vmUnmap(curVmid, va, sz);
+                IOLockLock(lock);
+                maps[mapIdx].busy = false;
+                gemVaActive--;
+                IOLockWakeup(lock, &vaDoneEvent, false);
+                continue;
+            }
+            if (b->unwired)
+                continue;
+            const bool ro = b->ro;
+            const bool reqUc = ((flags & (0xfu << 5)) == (4u << 5));
+            const bool mapNoCpu = b->noCpu && (__atomic_load_n(&gBoNcEnable, __ATOMIC_ACQUIRE) != 0) && !reqUc;
+            IOMemoryDescriptor *md = b->md;
+            maps[mapIdx].busy = true;
+            b->vaBusy++;
+            gemVaActive++;
+            md->retain();
+            IOLockUnlock(lock);
+
+            owner->vmMap(curVmid, va, md, off, sz, ro, mapNoCpu);
+
+            IOLockLock(lock);
+            maps[mapIdx].busy = false;
+            gemVaActive--;
+            Bo *b2 = findBo(h);
+            if (b2 && b2->vaBusy)
+                b2->vaBusy--;
+            IOLockWakeup(lock, &vaDoneEvent, false);
+            md->release();
+            rebinds++;
+        }
+    }
+
+    for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
+        if (bos[h].md) {
+            bos[h].needsRebind = false;
+            bos[h].rebindFailed = false;
+        }
+    }
+    clientUnwired = false;
+    unwireBusy = false;
+    IOLockWakeup(lock, &unwireEvent, false);
+
+    if (runWbinvdIfNoCpu && hadNoCpu && owner) {
+        IOLockUnlock(lock);
+        owner->runWakeWbinvd();
+        IOLockLock(lock);
+    }
+
+    if (rewiredBos > 0 || rebinds > 0) {
+        uint64_t dtNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dtNs);
+        OSAddAtomic64(1, &gRewireClients);
+        OSAddAtomic64(static_cast<SInt64>(rewiredBos), &gRewireBos);
+        OSAddAtomic64(static_cast<SInt64>(rebinds), &gRewireRebinds);
+        OSAddAtomic64(static_cast<SInt64>(dtNs / 1000000ull), &gRewireMs);
+    }
+    return !closing;
+}
+
+void IOAccelPhxNativeClient::snapshotMem(ClientMemSnap *out, uint64_t nowAbs) {
+    bzero(out, sizeof(*out));
+    if (!lock || !bos)
+        return;
+    IOLockLock(lock);
+    out->pid = clientPid;
+    bcopy(clientName, out->name, sizeof(out->name));
+    out->visBytes = visUsed;
+    out->hiBytes = hiUsed;
+    out->gttBytes = gttUsed;
+    out->hostBytes = hostUsed;
+    out->isWs = isWindowServer;
+    out->clientUnwired = clientUnwired;
+    uint64_t idleNs = 0;
+    if (nowAbs > lastSubmitAbs)
+        absolutetime_to_nanoseconds(nowAbs - lastSubmitAbs, &idleNs);
+    out->idleSec = idleNs / 1000000000ull;
+    for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
+        if (!bos[h].md)
+            continue;
+        out->liveBos++;
+        if (bos[h].unwired) {
+            out->unwiredBos++;
+            out->unwiredBytes += bos[h].size;
+        } else {
+            out->wiredBytes += bos[h].size;
+        }
+    }
+    IOLockUnlock(lock);
 }
 
 IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
@@ -6992,8 +7788,12 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
                 const uint64_t curPendSeq = __atomic_load_n(&pendFenceSeq, __ATOMIC_ACQUIRE);
                 if (curPendSeq && owner->clientSeqDone(vmid, curPendSeq)) {
                     Bo *fb = findBo(pendFenceHandle);
-                    if (fb && fb->kva && pendFenceOffset + 8 <= fb->size)
-                        bcopy(&curPendSeq, fb->kva + pendFenceOffset, 8);
+                    if (fb && pendFenceOffset + 8 <= fb->size) {
+                        if (fb->kva)
+                            bcopy(&curPendSeq, fb->kva + pendFenceOffset, 8);
+                        else if (fb->pageable && !fb->host && !fb->unwired)
+                            fb->md->writeBytes(pendFenceOffset, &curPendSeq, 8);
+                    }
                     __atomic_store_n(&pendFenceSeq, 0ull, __ATOMIC_RELEASE);
                 }
                 IOLockUnlock(lock);
@@ -8080,6 +8880,55 @@ static int phx_bg_hard_ms_sysctl SYSCTL_HANDLER_ARGS {
         return EINVAL;
     __atomic_store_n(&gBgHardMs, reqVal, __ATOMIC_RELEASE);
     return 0;
+}
+
+static int phx_mem_pageable_sysctl SYSCTL_HANDLER_ARGS {
+    int reqVal = __atomic_load_n(&gMemPageableMask, __ATOMIC_ACQUIRE);
+    const int sysctlErr = sysctl_handle_int(oidp, &reqVal, 0, req);
+    if (sysctlErr || !req->newptr)
+        return sysctlErr;
+    if (reqVal < 0 || reqVal > 7)
+        return EINVAL;
+    __atomic_store_n(&gMemPageableMask, reqVal, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int phx_sleep_unwire_sysctl SYSCTL_HANDLER_ARGS {
+    int reqVal = __atomic_load_n(&gSleepUnwireEnable, __ATOMIC_ACQUIRE);
+    const int sysctlErr = sysctl_handle_int(oidp, &reqVal, 0, req);
+    if (sysctlErr || !req->newptr)
+        return sysctlErr;
+    if (reqVal != 0 && reqVal != 1)
+        return EINVAL;
+    __atomic_store_n(&gSleepUnwireEnable, reqVal, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int phx_idle_unwire_sec_sysctl SYSCTL_HANDLER_ARGS {
+    int reqVal = __atomic_load_n(&gIdleUnwireSec, __ATOMIC_ACQUIRE);
+    const int sysctlErr = sysctl_handle_int(oidp, &reqVal, 0, req);
+    if (sysctlErr || !req->newptr)
+        return sysctlErr;
+    if (reqVal < 0 || reqVal > 3600)
+        return EINVAL;
+    __atomic_store_n(&gIdleUnwireSec, reqVal, __ATOMIC_RELEASE);
+    if (reqVal > 0 && gBringup)
+        gBringup->scheduleIdleReap();
+    return 0;
+}
+
+static int phx_clients_sysctl SYSCTL_HANDLER_ARGS {
+    if (PhxBringup *bringup = gBringup)
+        return bringup->clientsDump(req);
+    const char fallbackMsg[] = "offline";
+    return SYSCTL_OUT(req, fallbackMsg, sizeof(fallbackMsg));
+}
+
+static int phx_mem_stats_sysctl SYSCTL_HANDLER_ARGS {
+    if (PhxBringup *bringup = gBringup)
+        return bringup->memStatsDump(req);
+    const char fallbackMsg[] = "offline";
+    return SYSCTL_OUT(req, fallbackMsg, sizeof(fallbackMsg));
 }
 
 static int phxalib_sysctl SYSCTL_HANDLER_ARGS {

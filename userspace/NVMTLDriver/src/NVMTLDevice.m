@@ -2063,6 +2063,7 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 _Static_assert(sizeof(nvk_buffer) <= NVMTL_IC_PAYLOAD, "an import cache slot must hold a whole nvk_buffer");
 static nvmtl_ic g_ic;
 static os_unfair_lock g_ic_lock = OS_UNFAIR_LOCK_INIT;
+static int g_ic_timer;
 static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
 {
     const char *e = getenv(name); if (!e || !*e) return def;
@@ -2100,6 +2101,30 @@ static void nvmtl_ic_destroy_all(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
 {
     for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
 }
+static int nvmtl_ic_has_idle_locked(void)
+{
+    for (int i = 0; i < NVMTL_IC_SLOTS; i++)
+        if (g_ic.s[i].id && !g_ic.s[i].refs) return 1;
+    return 0;
+}
+static void nvmtl_ic_trim_timer(void);
+static void nvmtl_ic_schedule_trim(void)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ nvmtl_ic_trim_timer(); });
+}
+static void nvmtl_ic_trim_timer(void)
+{
+    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
+    int left = 0;
+    os_unfair_lock_lock(&g_ic_lock);
+    const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, NVMTL_IC_SLOTS);
+    left = nvmtl_ic_has_idle_locked();
+    if (!left) g_ic_timer = 0;
+    os_unfair_lock_unlock(&g_ic_lock);
+    nvmtl_ic_destroy_all(gone, n);
+    if (left) nvmtl_ic_schedule_trim();
+}
 static void nvmtl_ic_expire_now(void)
 {
     unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
@@ -2135,11 +2160,17 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
 static int nvmtl_ic_put(nvk_buffer *b)
 {
     unsigned char gone[NVMTL_IC_PAYLOAD];
+    int arm = 0;
     os_unfair_lock_lock(&g_ic_lock);
     const int r = nvmtl_ic_release(&g_ic, (uintptr_t)b->buf, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gone);
+    if (r == 1 && !g_ic_timer && nvmtl_ic_has_idle_locked()) {
+        g_ic_timer = 1;
+        arm = 1;
+    }
     os_unfair_lock_unlock(&g_ic_lock);
     if (r == 2) nvmtl_ic_destroy_all(&gone, 1);
     if (r) memset(b, 0, sizeof *b);
+    if (arm) nvmtl_ic_schedule_trim();
     return r != 0;
 }
 // Round 139: WindowServer composites every frame into its "CoreDisplay Assembly" surface (2880x1800 l10r, two of them),
