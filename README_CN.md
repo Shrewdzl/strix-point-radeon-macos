@@ -44,11 +44,13 @@
 
 ## `v1.2-preview` 更新亮点
 
+本次更新重点优化了桌面合成路径、显存直写翻页、RADV 命令流与后台调度，提高了插电和电池模式下 120 Hz 系统动画与窗口拖动的流畅度，并降低了核显功耗与发热。
+
 - **零 SDMA 3 槽硬件直写翻页 + 单 Pass 融合 GPU DCC-Diff**：`PhxBringup`（`1.0.90`）、`PhxAccel` 与 `NVMTLDriver` 协同直接从 3 个预留显存槽位完成 Pipe 0 硬件翻页（`debug.phxscanout_direct=1`），由单 Pass 融合计算着色器直接完成脏区差分与去瓦片写入（`100%` 融合命中、`0` 次 SDMA 回退）。
 - **原生 RADV → kext Submit 搭车提交 & MMIO 减负**：`libvulkan_radeon.dylib` 导出原生 `radv_darwin_set_direct_commit_tls()` 接口，将 24 字节直写提交尾包搭车附着到末次 GFX 提交（覆盖率 `~100%`），同时跳过冗余 MMIO 轮询（平均每帧跳过 `~13` 次 MMIO），消除额外内核往返。
-- **硬件 LUT + Night Shift 管线色彩同步**：默认启用 CoreDisplay 硬件 LUT 模式（`debug.phxagdc_lut=1`），通过 `PhxAccel` → `StrixAMDFB`（`strixSetPipeColor`）同步驱动 DCN 3.5 `CM_GAMUT_REMAP` 与 `CM_GAMCOR` 硬件色彩管线，完美支持 Night Shift 采样趾部识别与 Release 模式帧步调。
+- **硬件 LUT + Night Shift 管线色彩同步**：默认启用 CoreDisplay 硬件 LUT 模式（`debug.phxagdc_lut=1`），通过 `PhxAccel` → `StrixAMDFB`（`strixSetPipeColor`）同步驱动 DCN 3.5 `CM_GAMUT_REMAP` 与 `CM_GAMCOR` 硬件色彩管线，支持 Night Shift 采样趾部识别与 Release 模式帧步调。
 - **VBL 协同后台突发节流（`bg_pace_v2`）**：`PhxBringup 1.0.90` 在不饿死后台任务的前提下围绕 WindowServer 的 VBL 帧预算协调后台重突发提交（`debug.phx_bg_pace_v2=1`），电池多窗口场景下将 WindowServer 队列等待时间降低 `48%`、`p95` 帧耗时下降 `4.17 ms`。
-- **WindowServer Zen 5 P-core 拓扑亲和与沙盒清零**：自动将 WindowServer 核心线程绑定至 Zen 5 P-core（`ws_pcore`），优化 `NVMTLDriver` Pass/Barrier/唤醒热路径，并彻底消除 `WebKit.GPU` 稳态沙盒拒绝。
+- **WindowServer Zen 5 P-core 拓扑亲和与沙盒清零**：自动将 WindowServer 核心线程绑定至 Zen 5 P-core（`ws_pcore`），优化了 `NVMTLDriver` Pass/Barrier/唤醒热路径，并消除了 `WebKit.GPU` 稳态沙盒拒绝。
 - **Mesa / RADV PM4 命令流瘦身 `-35% ~ -52%`（VCN 4.0.5 100% 零回归）**：新增补丁 `0014..0017` 实现跨 Pass 着色器 L2 预取去重、动态渲染/裁剪/混合状态去重与 `64×64` 小表面 DCC/Clear 瘦身；实机桌面 PM4 命令流净减 `22%–28%`（多 Pass 清除最高 `-52%`），同时完整保留全部 16 项 VCN 4.0.5 编解码扩展（H.264 / HEVC / VP9 8/10-bit 5/5 逐像素零差异通过）。
 
 ### 参考机型 2880×1800 @ 120 Hz 实测数据（`v1.2-preview`）
@@ -56,10 +58,10 @@
 | 电源 / 场景 | 帧率（`120 Hz`） | `p95` 帧间隔 | 直写翻页 / SDMA | 整芯 / 核显功耗 | `Tctl` 温度 |
 |---|---|---|---|---|---|
 | 插电（AC）— 程序坞动画 | `118.6 fps`（`99.6%` 单周期） | `9.05 ms` | `100%` 直写 / `0` SDMA | `13.1 W` / `7.7 W` | `51.6 °C` |
-| 插电（AC）— 访达滚动 | `118.4 fps`（`99.2%` 单周期） | `9.36 ms` | `100%` 直写 / `0` SDMA | `17.0 W` / `12.6 W` | `53.3 °C` |
+| 插电（AC）— 访达窗口拖动 | `118.4 fps`（`99.2%` 单周期） | `9.36 ms` | `100%` 直写 / `0` SDMA | `17.0 W` / `12.6 W` | `53.3 °C` |
 | 插电（AC）— 重负载多窗口 | `113.3 fps`（`97.7%` 单周期） | `9.67 ms` | `100%` 直写 / `0` SDMA | `18.2 W` / `15.2 W` | `55.0 °C` |
 | 电池（DC）— 程序坞动画 | `119.1 fps`（`99.8%` 单周期） | `10.01 ms` | `100%` 直写 / `0` SDMA | `11.9 W` / `6.5 W` | `52.2 °C` |
-| 电池（DC）— 访达滚动 | `119.2 fps`（`99.6%` 单周期） | `10.67 ms` | `100%` 直写 / `0` SDMA | `13.1 W` / `8.4 W` | `51.8 °C` |
+| 电池（DC）— 访达窗口拖动 | `119.2 fps`（`99.6%` 单周期） | `10.67 ms` | `100%` 直写 / `0` SDMA | `13.1 W` / `8.4 W` | `51.8 °C` |
 | 电池（DC）— 重负载多窗口 | `111.1 fps`（`96.3%` 单周期） | `11.25 ms` | `100%` 直写 / `0` SDMA | `13.8 W` / `8.4 W` | `52.2 °C` |
 
 <details>

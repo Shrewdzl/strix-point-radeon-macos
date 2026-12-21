@@ -44,10 +44,12 @@ Reports from other Strix Point laptops and Mini PCs are very welcome.
 
 ## What's New in `v1.2-preview`
 
+This release focuses on optimizing the desktop compositing pipeline, direct scanout presentation, RADV command emission, and background GPU pacing, improving 120 Hz system animation and window-dragging smoothness on both AC and battery while reducing GPU power and temperature.
+
 - **Zero-SDMA 3-slot direct scanout & single-pass fused GPU DCC-Diff**: `PhxBringup` (`1.0.90`), `PhxAccel`, and `NVMTLDriver` flip composited Pipe 0 frames directly from 3 carve-out scanout slots (`debug.phxscanout_direct=1`) using a single-pass fused GPU diff/detile shader (`100%` fused hit rate, `0` SDMA fallbacks).
 - **Native RADV → kext submit piggyback & MMIO reduction**: `libvulkan_radeon.dylib` exports `radv_darwin_set_direct_commit_tls()`, attaching the 24-byte direct-scanout commit trailer to the final GFX submission (`~100%` flip coverage) while eliminating redundant per-flip MMIO polling (`~13` MMIO skips per flip).
 - **Hardware LUT & Night Shift pipe colour sync**: Enables CoreDisplay hardware LUT mode (`debug.phxagdc_lut=1`) with `PhxAccel` → `StrixAMDFB` pipe colour forwarding (`strixSetPipeColor`), DCN 3.5 `CM_GAMUT_REMAP` / `CM_GAMCOR` programming with sampled Night Shift toe handling, and release-mode surface pacing.
-- **VBL-coordinated background burst pacing (`bg_pace_v2`)**: `PhxBringup 1.0.90` paces heavy background GFX bursts around WindowServer's VBL frame budget (`debug.phx_bg_pace_v2=1`), cutting multi-window queue wait on battery (`-48%` WindowServer `qwait`, `p95` frame time `-4.17 ms`) without starving background workloads.
+- **VBL-coordinated background burst pacing (`bg_pace_v2`)**: `PhxBringup 1.0.90` paces heavy background GFX bursts around WindowServer's VBL frame budget (`debug.phx_bg_pace_v2=1`), reducing multi-window queue wait on battery (`-48%` WindowServer `qwait`, `p95` frame time `-4.17 ms`) without starving background workloads.
 - **WindowServer Zen 5 P-core affinity & zero steady-state sandbox denials**: Automatically pins WindowServer threads to Zen 5 P-cores (`ws_pcore`), cleans up pass/barrier/wakeup hot paths in `NVMTLDriver`, and latches `WebKit.GPU` sandbox denials to `0` in steady state.
 - **Mesa / RADV PM4 stream reduction (`-35%` to `-52%`) with 100% VCN zero regression**: Patches `0014..0017` deduplicate shader L2 prefetches, unchanged dynamic rendering/scissor/blend state, and small-surface (`64×64`) DCC clears — shrinking desktop PM4 dwords by `22%–28%` (up to `-52%` in multi-pass clears) while preserving all 16 VCN 4.0.5 hardware decode/encode extensions (`5/5` H.264, HEVC, and VP9 8/10-bit vectors pass with `0` pixel diffs).
 
@@ -56,10 +58,10 @@ Reports from other Strix Point laptops and Mini PCs are very welcome.
 | Power / Scenario | Frame Rate (`120 Hz`) | `p95` Frame Time | Direct Scanout / SDMA | Chip / GFX Power | `Tctl` Temp |
 |---|---|---|---|---|---|
 | AC — Dock animation | `118.6 fps` (`99.6%` 1-VBL) | `9.05 ms` | `100%` direct / `0` SDMA | `13.1 W` / `7.7 W` | `51.6 °C` |
-| AC — Finder scrolling | `118.4 fps` (`99.2%` 1-VBL) | `9.36 ms` | `100%` direct / `0` SDMA | `17.0 W` / `12.6 W` | `53.3 °C` |
+| AC — Finder window dragging | `118.4 fps` (`99.2%` 1-VBL) | `9.36 ms` | `100%` direct / `0` SDMA | `17.0 W` / `12.6 W` | `53.3 °C` |
 | AC — Heavy multi-window | `113.3 fps` (`97.7%` 1-VBL) | `9.67 ms` | `100%` direct / `0` SDMA | `18.2 W` / `15.2 W` | `55.0 °C` |
 | Battery (DC) — Dock animation | `119.1 fps` (`99.8%` 1-VBL) | `10.01 ms` | `100%` direct / `0` SDMA | `11.9 W` / `6.5 W` | `52.2 °C` |
-| Battery (DC) — Finder scrolling | `119.2 fps` (`99.6%` 1-VBL) | `10.67 ms` | `100%` direct / `0` SDMA | `13.1 W` / `8.4 W` | `51.8 °C` |
+| Battery (DC) — Finder window dragging | `119.2 fps` (`99.6%` 1-VBL) | `10.67 ms` | `100%` direct / `0` SDMA | `13.1 W` / `8.4 W` | `51.8 °C` |
 | Battery (DC) — Heavy multi-window | `111.1 fps` (`96.3%` 1-VBL) | `11.25 ms` | `100%` direct / `0` SDMA | `13.8 W` / `8.4 W` | `52.2 °C` |
 
 <details>
