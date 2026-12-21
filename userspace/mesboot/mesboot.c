@@ -31,6 +31,7 @@ static const struct rdna3_chip *chip;
 static uint32_t hdp_flush_dword;   // the kext's HDP flush register ("phx-hdp-flush-dword"), 0 when it has none
 static uint64_t g_vram_mc = 0x8000000000ull;
 static uint64_t fb_pa = 0;
+static uint64_t kext_build;
 
 static const char *strixarc_home_dir(void)
 {
@@ -110,6 +111,7 @@ static int open_kext(void)
    uint64_t hin[2] = {1, 0}, hout[4]; uint32_t hn = 4;
    if (kr == 0) kr = IOConnectCallScalarMethod(conn, SEL_HELLO, hin, 2, hout, &hn);
    if (kr) { fprintf(stderr, "open: 0x%x\n", kr); return -1; }
+   if (hn >= 2) kext_build = hout[1];
    return 0;
 }
 static uint32_t rd(uint32_t reg)
@@ -455,8 +457,8 @@ static int mes_submit(void *pkt, size_t size, size_t api_status_off, const char 
    q.api_status.api_completion_fence_addr = VA(SCH_WB + 32);
    q.api_status.api_completion_fence_value = sch_seq;
    uint32_t *qd = (uint32_t *)&q;
-   for (size_t i = 0; i < size / 4; i++) vw(SCH_RING + (sch_wptr + i) * 4, dw[i]);
-   for (size_t i = 0; i < sizeof(q) / 4; i++) vw(SCH_RING + (sch_wptr + size / 4 + i) * 4, qd[i]);
+   for (size_t i = 0; i < size / 4; i++) vw(SCH_RING + ((sch_wptr + i) & 1023u) * 4, dw[i]);
+   for (size_t i = 0; i < sizeof(q) / 4; i++) vw(SCH_RING + ((sch_wptr + size / 4 + i) & 1023u) * 4, qd[i]);
    sch_wptr += (uint32_t)((size + sizeof(q)) / 4);
    vw(SCH_WB + 16, sch_wptr); vw(SCH_WB + 20, 0);          // wptr shadow (polled by MES) before the doorbell
    db(0x16 * 4, sch_wptr);
@@ -800,6 +802,13 @@ static void mec_test(void)
 #define GFX_MQD  0x2575000ull            // v11_gfx_mqd, 2 KiB
 #define GFX_CSB  0x2576000ull            // RLC clear-state buffer (RLC_CSIB_*), as gfx_v11_0_init_csb
 #define GFX_DB   0x116u
+#define GFX_HI_RING  0x25A0000ull        // 8 KiB ring (2048 dw) for ME0 pipe 0 queue 1 (q3)
+#define GFX_HI_RDW   2048u
+#define GFX_HI_WB    0x25A4000ull        // +0 rptr, +16 wptr poll, +64 self-test marker
+#define GFX_HI_MQD   0x25A5000ull        // v11_gfx_mqd, 2 KiB
+#define GFX_HI_FENCE 0x25B0000ull        // 64-bit VRAM fence for q3
+#define GFX_HI_DB    0x118u              // dword 0x118 -> byte 0x460 (inside CP_RB_DOORBELL_RANGE 0x458..0x7F8)
+#define GFX_HI_PRIO  15u
 #include "csb_gfx11.h"
 #include "cp_regs_gc11_5.h"
 // GCVM_L2_PROTECTION_FAULT_CNTL.CLEAR_PROTECTION_FAULT_STATUS_ADDR (bit 0), as Linux's gmc code does it
@@ -943,6 +952,111 @@ static void gfx_ib_test(uint32_t *wp, int k, int lnx)
              rd(SEG0(0x15c9)), gerr0, rd(SEG0(0x1ddb)));
    *wp = w;
 }
+static void gfx_hi_remove_cleanup(void)
+{
+   union MESAPI__REMOVE_QUEUE rm;
+   memset(&rm, 0, sizeof(rm));
+   rm.header.type = MES_API_TYPE_SCHEDULER;
+   rm.header.opcode = MES_SCH_API_REMOVE_QUEUE;
+   rm.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+   rm.doorbell_offset = GFX_HI_DB;
+   rm.pipe_id = 0;
+   rm.queue_id = 1;
+   rm.queue_type = MES_QUEUE_TYPE_GFX;
+   rm.unmap_legacy_gfx_queue = 1;
+   rm.unmap_legacy_queue = 1;
+   (void)mes_submit(&rm, sizeof(rm), offsetof(union MESAPI__REMOVE_QUEUE, api_status), "REMOVE_QUEUE(gfx_hi,cleanup)");
+}
+
+static void gfx_hi_setup_and_adopt(int do_adopt)
+{
+   if (!chip || chip->id != RDNA3_CHIP_STRIX_POINT) return;
+   char no_q3_path[1024];
+   snprintf(no_q3_path, sizeof(no_q3_path), "%s/phxboot-no-q3", strixarc_home_dir());
+   if (access(no_q3_path, F_OK) == 0) {
+      printf("gfx_hi: %s present, skipping q3 (single-queue q1 mode)\n", no_q3_path);
+      return;
+   }
+   if (do_adopt && kext_build < 87ull) {
+      printf("gfx_hi: PhxBringup build %llu < 87, skipping q3 (single-queue q1 mode)\n", (unsigned long long)kext_build);
+      return;
+   }
+   for (uint64_t off = 0; off < GFX_HI_RDW * 4ull; off += 4) vw(GFX_HI_RING + off, 0);
+   for (uint64_t off = 0; off < 0x2000ull; off += 4) vw(GFX_HI_WB + off, 0);
+   for (uint64_t off = 0; off < 0x1000ull; off += 4) vw(GFX_HI_FENCE + off, 0);
+
+   const uint64_t ring_mc = MC(GFX_HI_RING), rb_base = ring_mc >> 8;
+   const uint64_t rptr_mc = MC(GFX_HI_WB), wpoll_mc = MC(GFX_HI_WB + 16), mqd_mc = MC(GFX_HI_MQD);
+   struct { uint32_t off, val; } m[] = {
+      {128, (uint32_t)mqd_mc & 0xFFFFFFFCu}, {129, (uint32_t)(mqd_mc >> 32)},
+      {162, 0x00000100u},
+      {131, 0u}, {134, GFX_HI_PRIO}, {135, 0x00000A01u},
+      {136, (uint32_t)rb_base}, {137, (uint32_t)(rb_base >> 32)},
+      {139, (uint32_t)rptr_mc & 0xFFFFFFFCu}, {140, (uint32_t)(rptr_mc >> 32) & 0xFFFFu},
+      {141, (uint32_t)wpoll_mc & 0xFFFFFFFCu}, {142, (uint32_t)(wpoll_mc >> 32) & 0xFFFFu},
+      {145, 0x00A00000u | 10u | (8u << 8)},
+      {143, (GFX_HI_DB << 2) | (1u << 30)},
+      {138, 0u}, {149, 0u}, {150, 0u},
+      {130, 1u},
+   };
+   for (size_t i = 0; i < sizeof(m) / sizeof(m[0]); i++) vw(GFX_HI_MQD + m[i].off * 4, m[i].val);
+   if (hdp_flush_dword) { wr_abs(hdp_flush_dword, 0); (void)rd_abs(0x2004); }
+
+   union MESAPI__ADD_QUEUE a;
+   memset(&a, 0, sizeof(a));
+   a.header.type = MES_API_TYPE_SCHEDULER;
+   a.header.opcode = MES_SCH_API_ADD_QUEUE;
+   a.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+   a.pipe_id = 0; a.queue_id = 1;
+   a.doorbell_offset = GFX_HI_DB;
+   a.mqd_addr = mqd_mc;
+   a.wptr_addr = wpoll_mc;
+   a.queue_type = MES_QUEUE_TYPE_GFX;
+   a.map_legacy_kq = 1;
+   if (mes_submit(&a, sizeof(a), offsetof(union MESAPI__ADD_QUEUE, api_status), "ADD_QUEUE(gfx_hi,2A,legacy_kq)")) {
+      fprintf(stderr, "WARN: gfx_hi q3 ADD_QUEUE failed; continuing in single-queue q1 mode\n");
+      return;
+   }
+
+   uint32_t qw = 0;
+   vw(GFX_HI_RING + qw++ * 4, 0xC0001000u); vw(GFX_HI_RING + qw++ * 4, 0u);
+   vw(GFX_HI_RING + qw++ * 4, 0xC0033700u); vw(GFX_HI_RING + qw++ * 4, 0x00100500u);
+   vw(GFX_HI_RING + qw++ * 4, (uint32_t)MC(GFX_HI_WB + 64));
+   vw(GFX_HI_RING + qw++ * 4, (uint32_t)(MC(GFX_HI_WB + 64) >> 32));
+   vw(GFX_HI_RING + qw++ * 4, 0x5A5A2A2Au);
+   vw(GFX_HI_RING + qw++ * 4, 0xC0064900u); vw(GFX_HI_RING + qw++ * 4, 0x06603514u);
+   vw(GFX_HI_RING + qw++ * 4, 0x40000000u);
+   vw(GFX_HI_RING + qw++ * 4, (uint32_t)MC(GFX_HI_FENCE));
+   vw(GFX_HI_RING + qw++ * 4, (uint32_t)(MC(GFX_HI_FENCE) >> 32));
+   vw(GFX_HI_RING + qw++ * 4, 1u); vw(GFX_HI_RING + qw++ * 4, 0u); vw(GFX_HI_RING + qw++ * 4, 0u);
+   if (hdp_flush_dword) { wr_abs(hdp_flush_dword, 0); (void)rd_abs(0x2004); }
+   vw(GFX_HI_WB + 16, qw); vw(GFX_HI_WB + 20, 0);
+   if (hdp_flush_dword) { wr_abs(hdp_flush_dword, 0); (void)rd_abs(0x2004); }
+   db(GFX_HI_DB * 4, qw);
+
+   int alive = 0;
+   for (int i = 0; i < 400; i++) {
+      usleep(500);
+      if (vr(GFX_HI_FENCE) >= 1u && vr(GFX_HI_WB + 64) == 0x5A5A2A2Au) { alive = 1; break; }
+   }
+   printf("gfx_hi: marker=0x%08x (want 5a5a2a2a) fence=%u wptr=%u rptr_wb=%u -> %s\n",
+          vr(GFX_HI_WB + 64), vr(GFX_HI_FENCE), qw, vr(GFX_HI_WB), alive ? "OK" : "TIMEOUT");
+   if (!alive) {
+      fprintf(stderr, "WARN: gfx_hi q3 self-test timeout; removing q3 and continuing in single-queue q1 mode\n");
+      gfx_hi_remove_cleanup();
+      return;
+   }
+   if (do_adopt) {
+      uint64_t in[6] = {GFX_HI_RING, GFX_HI_RDW, GFX_HI_WB, GFX_HI_DB * 4, qw, GFX_HI_FENCE | 3ull};
+      kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_ADOPTQ, in, 6, NULL, NULL);
+      printf("adopt gfx_hi queue -> kr 0x%x\n", kr);
+      if (kr != KERN_SUCCESS) {
+         fprintf(stderr, "WARN: adopt gfx_hi q3 failed kr=0x%x; removing q3 and continuing in single-queue q1 mode\n", kr);
+         gfx_hi_remove_cleanup();
+      }
+   }
+}
+
 static void gfx_via_mes(void)
 {
    for (unsigned i = 0; i < GFX_RDW; i++) vw(GFX_RING + i * 4, 0);
@@ -1038,6 +1152,10 @@ static void gfx_via_mes(void)
       uint64_t in[6] = {GFX_RING, GFX_RDW, GFX_WB, GFX_DB * 4, w, 0x2580000 | 1};
       kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_ADOPTQ, in, 6, NULL, NULL);
       printf("adopt gfx queue -> kr 0x%x\n", kr);
+      if (kr == KERN_SUCCESS)
+         gfx_hi_setup_and_adopt(1);
+   } else if (env_on("MESBOOT_GFX_HI")) {
+      gfx_hi_setup_and_adopt(0);
    }
 }
 

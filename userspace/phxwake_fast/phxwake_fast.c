@@ -81,6 +81,13 @@
 #define GFX_CSB   0x2576000ull
 #define GFX_FENCE 0x2580000ull
 #define GFX_DB    0x116u
+#define GFX_HI_RING  0x25A0000ull
+#define GFX_HI_RDW   2048u
+#define GFX_HI_WB    0x25A4000ull
+#define GFX_HI_MQD   0x25A5000ull
+#define GFX_HI_FENCE 0x25B0000ull
+#define GFX_HI_DB    0x118u
+#define GFX_HI_PRIO  15u
 #define MES_RES1  0x2590000ull
 #define DUMMY_PG  0x2800000ull
 
@@ -213,6 +220,8 @@ static int open_kext(void)
         fprintf(stderr, "phxwake_fast: SEL_HELLO failed 0x%08x\n", kr);
         return -1;
     }
+    if (kext_build == 0 && hn >= 2)
+        kext_build = hout[1];
     if (!chip) {
         fprintf(stderr, "phxwake_fast: unknown GPU device-id 0x%04x\n", devid);
         return -1;
@@ -597,6 +606,9 @@ static int step_gart_fast(void)
         {GFX_WB,    0x4000},   /* GFX WB/MQD/CSB(8K) */
         {GFX_FENCE, 0x1000},   /* gfx fence */
         {MES_RES1,  0x1000},   /* MES resource_1 */
+        {GFX_HI_RING,  0x2000}, /* gfx_hi q3 8 KiB ring */
+        {GFX_HI_WB,    0x2000}, /* gfx_hi q3 WB + MQD */
+        {GFX_HI_FENCE, 0x1000}, /* gfx_hi q3 fence */
         {DUMMY_PG,  0x1000},   /* L2 fault redirect dummy page */
     };
     for (size_t idx = 0; idx < sizeof(used_regions) / sizeof(used_regions[0]); idx++)
@@ -758,9 +770,9 @@ static int mes_submit(void *pkt, size_t size, size_t api_status_off, const char 
     query.api_status.api_completion_fence_value = sch_seq;
     uint32_t *qdw = (uint32_t *)&query;
     for (size_t idx = 0; idx < size / 4; idx++)
-        vw(SCH_RING + (sch_wptr + idx) * 4, dw[idx]);
+        vw(SCH_RING + ((sch_wptr + idx) & 1023u) * 4, dw[idx]);
     for (size_t idx = 0; idx < sizeof(query) / 4; idx++)
-        vw(SCH_RING + (sch_wptr + size / 4 + idx) * 4, qdw[idx]);
+        vw(SCH_RING + ((sch_wptr + size / 4 + idx) & 1023u) * 4, qdw[idx]);
     sch_wptr += (uint32_t)((size + sizeof(query)) / 4);
     vw(SCH_WB + 16, sch_wptr);
     vw(SCH_WB + 20, 0);
@@ -777,6 +789,127 @@ static int mes_submit(void *pkt, size_t size, size_t api_status_off, const char 
         return -1;
     }
     return 0;
+}
+
+static void step_gfx_hi_remove_cleanup(void)
+{
+    union MESAPI__REMOVE_QUEUE rm;
+    memset(&rm, 0, sizeof(rm));
+    rm.header.type = MES_API_TYPE_SCHEDULER;
+    rm.header.opcode = MES_SCH_API_REMOVE_QUEUE;
+    rm.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+    rm.doorbell_offset = GFX_HI_DB;
+    rm.pipe_id = 0;
+    rm.queue_id = 1;
+    rm.queue_type = MES_QUEUE_TYPE_GFX;
+    rm.unmap_legacy_gfx_queue = 1;
+    rm.unmap_legacy_queue = 1;
+    (void)mes_submit(&rm, sizeof(rm), offsetof(union MESAPI__REMOVE_QUEUE, api_status), "REMOVE_QUEUE(gfx_hi,cleanup)");
+}
+
+static void step_gfx_hi_optional(void)
+{
+    if (!chip || chip->id != RDNA3_CHIP_STRIX_POINT)
+        return;
+    char no_q3_path[1024];
+    snprintf(no_q3_path, sizeof(no_q3_path), "%s/phxboot-no-q3", strixarc_home_dir());
+    if (access(no_q3_path, F_OK) == 0) {
+        printf("phxwake_fast: %s present, skipping q3 (single-queue q1 mode)\n", no_q3_path);
+        return;
+    }
+    if (kext_build < 87ull) {
+        printf("phxwake_fast: PhxBringup build %llu < 87, skipping q3 (single-queue q1 mode)\n",
+               (unsigned long long)kext_build);
+        return;
+    }
+    vzero(GFX_HI_RING, GFX_HI_RDW * 4ull);
+    vzero(GFX_HI_WB, 0x2000ull);
+    vzero(GFX_HI_FENCE, 0x1000ull);
+
+    const uint64_t ring_mc = MC(GFX_HI_RING), rb_base = ring_mc >> 8;
+    const uint64_t rptr_mc = MC(GFX_HI_WB), wpoll_mc = MC(GFX_HI_WB + 16), mqd_mc = MC(GFX_HI_MQD);
+    struct { uint32_t off, val; } mqd_entries[] = {
+        {128, (uint32_t)mqd_mc & 0xfffffffcu}, {129, (uint32_t)(mqd_mc >> 32)},
+        {162, 0x00000100u},
+        {131, 0u}, {134, GFX_HI_PRIO}, {135, 0x00000a01u},
+        {136, (uint32_t)rb_base}, {137, (uint32_t)(rb_base >> 32)},
+        {139, (uint32_t)rptr_mc & 0xfffffffcu}, {140, (uint32_t)(rptr_mc >> 32) & 0xffffu},
+        {141, (uint32_t)wpoll_mc & 0xfffffffcu}, {142, (uint32_t)(wpoll_mc >> 32) & 0xffffu},
+        {145, 0x00a00000u | 10u | (8u << 8)},
+        {143, (GFX_HI_DB << 2) | (1u << 30)},
+        {138, 0u}, {149, 0u}, {150, 0u},
+        {130, 1u},
+    };
+    for (size_t idx = 0; idx < sizeof(mqd_entries) / sizeof(mqd_entries[0]); idx++)
+        vw(GFX_HI_MQD + mqd_entries[idx].off * 4, mqd_entries[idx].val);
+    if (hdp_flush_dword) {
+        wr_abs(hdp_flush_dword, 0);
+        (void)rd_abs(0x2004);
+    }
+
+    union MESAPI__ADD_QUEUE add_hi;
+    memset(&add_hi, 0, sizeof(add_hi));
+    add_hi.header.type = MES_API_TYPE_SCHEDULER;
+    add_hi.header.opcode = MES_SCH_API_ADD_QUEUE;
+    add_hi.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
+    add_hi.pipe_id = 0;
+    add_hi.queue_id = 1;
+    add_hi.doorbell_offset = GFX_HI_DB;
+    add_hi.mqd_addr = mqd_mc;
+    add_hi.wptr_addr = wpoll_mc;
+    add_hi.queue_type = MES_QUEUE_TYPE_GFX;
+    add_hi.map_legacy_kq = 1;
+    if (mes_submit(&add_hi, sizeof(add_hi), offsetof(union MESAPI__ADD_QUEUE, api_status), "ADD_QUEUE(gfx_hi,2A)")) {
+        fprintf(stderr, "phxwake_fast: WARN: gfx_hi q3 ADD_QUEUE failed; continuing in single-queue q1 mode\n");
+        return;
+    }
+
+    uint32_t qw = 0;
+    vw(GFX_HI_RING + qw++ * 4, 0xC0001000u); vw(GFX_HI_RING + qw++ * 4, 0u);
+    vw(GFX_HI_RING + qw++ * 4, 0xC0033700u); vw(GFX_HI_RING + qw++ * 4, 0x00100500u);
+    vw(GFX_HI_RING + qw++ * 4, (uint32_t)MC(GFX_HI_WB + 64));
+    vw(GFX_HI_RING + qw++ * 4, (uint32_t)(MC(GFX_HI_WB + 64) >> 32));
+    vw(GFX_HI_RING + qw++ * 4, 0x5A5A2A2Au);
+    vw(GFX_HI_RING + qw++ * 4, 0xC0064900u); vw(GFX_HI_RING + qw++ * 4, 0x06603514u);
+    vw(GFX_HI_RING + qw++ * 4, 0x40000000u);
+    vw(GFX_HI_RING + qw++ * 4, (uint32_t)MC(GFX_HI_FENCE));
+    vw(GFX_HI_RING + qw++ * 4, (uint32_t)(MC(GFX_HI_FENCE) >> 32));
+    vw(GFX_HI_RING + qw++ * 4, 1u); vw(GFX_HI_RING + qw++ * 4, 0u); vw(GFX_HI_RING + qw++ * 4, 0u);
+    if (hdp_flush_dword) {
+        wr_abs(hdp_flush_dword, 0);
+        (void)rd_abs(0x2004);
+    }
+    vw(GFX_HI_WB + 16, qw);
+    vw(GFX_HI_WB + 20, 0);
+    if (hdp_flush_dword) {
+        wr_abs(hdp_flush_dword, 0);
+        (void)rd_abs(0x2004);
+    }
+    db(GFX_HI_DB * 4, qw);
+
+    bool alive = false;
+    for (int step = 0; step < 400; step++) {
+        usleep(500);
+        if (vr(GFX_HI_FENCE) >= 1u && vr(GFX_HI_WB + 64) == 0x5A5A2A2Au) {
+            alive = true;
+            break;
+        }
+    }
+    if (!alive) {
+        fprintf(stderr, "phxwake_fast: WARN: gfx_hi q3 self-test timeout (marker=0x%08x fence=%u); falling back to single-queue q1\n",
+                vr(GFX_HI_WB + 64), vr(GFX_HI_FENCE));
+        step_gfx_hi_remove_cleanup();
+        return;
+    }
+    uint64_t adopt_hi[6] = {GFX_HI_RING, GFX_HI_RDW, GFX_HI_WB, GFX_HI_DB * 4, qw, GFX_HI_FENCE | 3ull};
+    kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_ADOPTQ, adopt_hi, 6, NULL, NULL);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "phxwake_fast: WARN: adopt gfx_hi q3 failed kr=0x%08x; falling back to single-queue q1\n", kr);
+        step_gfx_hi_remove_cleanup();
+        return;
+    }
+    printf("phxwake_fast: gfx_hi q3 ready (pipe=0 queue=1 db=0x%x prio=%u wptr=%u)\n",
+           GFX_HI_DB * 4u, GFX_HI_PRIO, qw);
 }
 
 static int step_queues_and_adopt(void)
@@ -989,6 +1122,7 @@ static int step_queues_and_adopt(void)
         fprintf(stderr, "phxwake_fast: adopt gfx failed kr=0x%08x\n", kr);
         return -1;
     }
+    step_gfx_hi_optional();
     return 0;
 }
 
@@ -1018,8 +1152,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "selftest FAIL: GRBM_GFX_CNTL offset mismatch 0x%x\n", SEG1(0x900));
             return 1;
         }
-        printf("phxwake_fast selftest PASS (17 fw slots, csb=%lu dw)\n",
-               (unsigned long)(sizeof(kCsbGfx11) / 4));
+        if ((GFX_HI_RING & 0xFFu) != 0 || (GFX_HI_FENCE & 7u) != 0 ||
+            GFX_HI_DB * 4u < (GFX_DB << 2) || GFX_HI_DB * 4u > 0x7f8u ||
+            GFX_HI_RING < 0x25A0000ull || GFX_HI_FENCE + 0x1000ull > 0x25C0000ull ||
+            sizeof(union MESAPI__ADD_QUEUE) != 256u || sizeof(union MESAPI__REMOVE_QUEUE) != 256u) {
+            fprintf(stderr, "selftest FAIL: gfx_hi q3 layout/MES packet invariant mismatch\n");
+            return 1;
+        }
+        printf("phxwake_fast selftest PASS (17 fw slots, csb=%lu dw, q3_ring=0x%llx q3_db=0x%x q3_prio=%u)\n",
+               (unsigned long)(sizeof(kCsbGfx11) / 4), (unsigned long long)GFX_HI_RING, GFX_HI_DB * 4u, GFX_HI_PRIO);
         return 0;
     }
 

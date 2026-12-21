@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StrixArc Contributors <contributors@strixarc.local>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] radv/darwin: deduplicate redundant per-CB shader L2 prefetch
+ packets
+
+Track shader virtual addresses already prefetched into L2 within the
+current command buffer using a 64-entry direct-mapped cache, skipping
+duplicate CP_DMA prefetch packets across repeated compositor render
+passes.
+
+Can be disabled at runtime with RADV_NO_PREFETCH_DEDUP=1.
+---
+ src/amd/vulkan/radv_cmd_buffer.c |  7 +++++++
+ src/amd/vulkan/radv_cmd_buffer.h |  3 +++
+ src/amd/vulkan/radv_device.h     | 27 +++++++++++++++++++++++++++
+ 3 files changed, 37 insertions(+)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 1ae3241..47e73a5 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -3077,6 +3077,13 @@ radv_emit_shader_prefetch(struct radv_cmd_buffer *cmd_buffer, struct radv_shader
+    struct radv_cmd_stream *cs = radv_get_pm4_cs(cmd_buffer);
+    const uint64_t va = radv_shader_get_va(shader);
+ 
++   if (radv_darwin_opt_prefetch_dedup_enabled() && !cmd_buffer->state.cond_render.enabled) {
++      const uint32_t slot = (uint32_t)((va >> 8) ^ (va >> 14)) & (RADV_PREFETCH_CACHE_SIZE - 1u);
++      if (cmd_buffer->state.prefetched_shader_vas[slot] == va)
++         return;
++      cmd_buffer->state.prefetched_shader_vas[slot] = va;
++   }
++
+    radv_cs_cp_dma_prefetch(device, cs, va, shader->code_size, cmd_buffer->state.cond_render.enabled);
+ }
+ 
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+index 523c829..434000c 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -304,6 +304,9 @@ struct radv_cmd_state {
+ 
+    uint32_t prefetch_L2_mask;
+ 
++#define RADV_PREFETCH_CACHE_SIZE 64u
++   uint64_t prefetched_shader_vas[RADV_PREFETCH_CACHE_SIZE];
++
+    struct radv_graphics_pipeline *graphics_pipeline;
+    struct radv_shader_part *emitted_vs_prolog;
+    struct radv_shader *gs_copy_shader;
+diff --git a/src/amd/vulkan/radv_device.h b/src/amd/vulkan/radv_device.h
+index e64d8c5..b6d920a 100644
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -383,4 +383,31 @@ VkResult radv_device_init_utrace(struct radv_device *device);
+ 
+ void radv_device_finish_utrace(struct radv_device *device);
+ 
++#define RADV_DARWIN_OPT_PREFETCH_DEDUP (1u << 0)
++
++static inline uint32_t
++radv_darwin_opt_flags(void)
++{
++   static int cached = -1;
++   if (unlikely(cached < 0)) {
++      uint32_t mask = RADV_DARWIN_OPT_PREFETCH_DEDUP;
++      const char *env_mask = getenv("RADV_DARWIN_OPT_MASK");
++      if (env_mask && *env_mask)
++         mask = (uint32_t)strtoul(env_mask, NULL, 0);
++      const char *env_no_pref = getenv("RADV_NO_PREFETCH_DEDUP");
++      if (!env_no_pref || !*env_no_pref)
++         env_no_pref = getenv("RADV_DARWIN_NO_PREFETCH_DEDUP");
++      if (env_no_pref && env_no_pref[0] == '1')
++         mask &= ~RADV_DARWIN_OPT_PREFETCH_DEDUP;
++      cached = (int)mask;
++   }
++   return (uint32_t)cached;
++}
++
++static inline bool
++radv_darwin_opt_prefetch_dedup_enabled(void)
++{
++   return (radv_darwin_opt_flags() & RADV_DARWIN_OPT_PREFETCH_DEDUP) != 0u;
++}
++
+ #endif /* RADV_DEVICE_H */

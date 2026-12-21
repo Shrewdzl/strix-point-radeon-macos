@@ -17,7 +17,7 @@ __private_extern__ kern_return_t _stop(kmod_info_t *ki, void *data) {
 }
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(org.drip.PhxBringup, "1.0.83", _start, _stop)
+KMOD_EXPLICIT_DECL(org.drip.PhxBringup, "1.0.90", _start, _stop)
 
 __private_extern__ const char *OSKextGetCurrentIdentifier(void) { return kmod_info.name; }
 __private_extern__ const char *OSKextGetCurrentVersionString(void) { return kmod_info.version; }

@@ -408,6 +408,54 @@ start_vcn_at_boot() {
     ( sleep "${PHXBOOT_VCN_WAIT:-20}"; rm -f "${GPU_HOME}/vcn.pending"; sync ) &
 }
 
+arm_phxagdc_lut() {
+    if [ -f "${GPU_HOME}/phxagdc-lut-once" ]; then
+        local LUT_REQ="" LUT_VAL=1
+        { IFS= read -r -n 64 LUT_REQ < "${GPU_HOME}/phxagdc-lut-once"; } 2>/dev/null || true
+        rm -f "${GPU_HOME}/phxagdc-lut-once"; sync
+        LUT_REQ="${LUT_REQ#"${LUT_REQ%%[![:space:]]*}"}"
+        LUT_REQ="${LUT_REQ%"${LUT_REQ##*[![:space:]]}"}"
+        case "${LUT_REQ}" in [1-7]) LUT_VAL="${LUT_REQ}" ;; *) LUT_VAL=1 ;; esac
+        sysctl -w debug.phxagdc_lut="${LUT_VAL}" >/dev/null 2>&1
+        echo "phxagdc_lut one-shot armed: req=${LUT_REQ:-empty} val=${LUT_VAL} live=$(sysctl -n debug.phxagdc_lut 2>/dev/null)"
+    elif [ ! -e "${GPU_HOME}/phx-no-lut" ]; then
+        sysctl -w debug.phxagdc_lut=1 >/dev/null 2>&1
+        echo "phxagdc_lut persistent armed: val=1 live=$(sysctl -n debug.phxagdc_lut 2>/dev/null)"
+    else
+        echo "phxagdc_lut disabled by ${GPU_HOME}/phx-no-lut (live=$(sysctl -n debug.phxagdc_lut 2>/dev/null))"
+    fi
+}
+
+arm_phxscanout_direct_when_ready() {
+    if [ -e "${GPU_HOME}/phx-no-direct" ]; then
+        echo "phxscanout_direct disabled by ${GPU_HOME}/phx-no-direct (live=$(sysctl -n debug.phxscanout_direct 2>/dev/null))"
+        return 0
+    fi
+    local lut_live
+    lut_live=$(sysctl -n debug.phxagdc_lut 2>/dev/null || echo 0)
+    case "${lut_live}" in ''|*[!0-9]*) lut_live=0 ;; esac
+    if [ "${lut_live}" -eq 0 ]; then
+        echo "phxscanout_direct skipped: debug.phxagdc_lut=${lut_live}"
+        return 0
+    fi
+    local max_ticks="${PHXBOOT_DIRECT_WAIT_TICKS:-60}"
+    local poll_sec="${PHXBOOT_DIRECT_POLL_SEC:-0.5}"
+    local tick=0 st="" cp=0
+    while [ "${tick}" -lt "${max_ticks}" ]; do
+        st=$(sysctl -n debug.phxscanout_state 2>/dev/null || echo "")
+        cp=$(sysctl -n debug.phxscanout_copies 2>/dev/null || echo 0)
+        case "${cp}" in ''|*[!0-9]*) cp=0 ;; esac
+        if [ "${st}" = "on" ] && [ "${cp}" -ge 2 ]; then
+            sysctl -w debug.phxscanout_direct=1 >/dev/null 2>&1
+            echo "phxscanout_direct armed after scanout ready: lut=${lut_live} state=${st} copies=${cp} live=$(sysctl -n debug.phxscanout_direct 2>/dev/null)"
+            return 0
+        fi
+        sleep "${poll_sec}"
+        tick=$((tick + 1))
+    done
+    echo "phxscanout_direct timed out waiting for scanout ready (state=${st:-unset}, copies=${cp:-0}); keeping 0"
+}
+
 if [ "${M2_ACTIVE}" = 1 ]; then
     set_sysctl_checked debug.nvaccelfb 1 || m2_fail "sysctl debug.nvaccelfb=1 failed"
     set_sysctl_checked debug.nvaccel_iop 1 || m2_fail "sysctl debug.nvaccel_iop=1 failed"
@@ -417,6 +465,7 @@ if [ "${M2_ACTIVE}" = 1 ]; then
         [ "$(sysctl -n debug.phxagdc 2>/dev/null)" = 1 ] && break
         sleep 0.02
     done
+    arm_phxagdc_lut
     set_sysctl_checked debug.nvaccel_iop_sse 1 || m2_fail "sysctl debug.nvaccel_iop_sse=1 failed"
     set_sysctl_checked debug.nvaccel_iop_vsync 1 || m2_fail "sysctl debug.nvaccel_iop_vsync=1 failed"
     nvaccelfb_val=$(sysctl -n debug.nvaccelfb 2>/dev/null || echo "")
@@ -522,9 +571,10 @@ if [ "${M2_ACTIVE}" = 1 ]; then
 
     release_fb
     echo "armed and released at $(date '+%T') (mode=${BOOT_MODE}); agdc $(sysctl -n debug.phxagdc)"
+    ( arm_phxscanout_direct_when_ready ) &
     if [ "${SDMA_ENABLED}" = 1 ]; then
         ( sleep "${PHXBOOT_SDMA_WAIT:-60}"
-          echo "SDMA after wait: $(sysctl -n debug.phxscanout_copies 2>/dev/null) frames; state: $(sysctl -n debug.phxscanout_state 2>/dev/null); mismatch: $(sysctl -n debug.phxscanout_mismatch 2>/dev/null)"
+          echo "SDMA after wait: $(sysctl -n debug.phxscanout_copies 2>/dev/null) frames; state: $(sysctl -n debug.phxscanout_state 2>/dev/null); direct: $(sysctl -n debug.phxscanout_direct 2>/dev/null) (flips=$(sysctl -n debug.phxscanout_direct_flips 2>/dev/null)); mismatch: $(sysctl -n debug.phxscanout_mismatch 2>/dev/null)"
           rm -f "${GPU_HOME}/gpucopy.pending"; sync ) &
     fi
 

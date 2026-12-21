@@ -55,7 +55,8 @@
 说明：
 
 - `NVMTLDriver.bundle` 还需要 NullMoth 的着色器转换库 `libnvmtl_translate.dylib`（LGPL-3.0-or-later）及 `air-runtime/` 下的 `libLLVM.dylib`、`libzstd.1.dylib`。把二进制放进 `Contents/MacOS/`，并使用 `userspace/NVMTLDriver/Info.plist`。来源与许可见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
-- Mesa 需以 `-Dvideo-codecs=all` 构建，才能同时启用硬件解码与硬件编码。
+- `userspace/NVMTLDriver/build.sh` 与 `kernel/PhxBringup/build.sh` 会自动以相对路径引用 `common/include/phx_scanout_direct_abi.h`，无需配置任何本地绝对路径。
+- Mesa 需在 `f5cb8ee` + Cobalt64 `0001..0009` 基础上依次应用 `userspace/mesa-patches/` 中的 `0001..0017` 补丁并以 `-Dvideo-codecs=all` 构建，即可同时启用原生搭车提交、PM4 瘦身与 VCN 4.0.5 硬件编解码。
 - FFmpeg 的 `lib/` 目录需与 `userspace/vkshim/build.sh` 生成的 `libvulkan.dylib` 配套使用。
 
 ## 4. 安装自己构建的版本

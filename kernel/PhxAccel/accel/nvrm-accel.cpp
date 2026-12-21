@@ -42,7 +42,11 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
+#include "phx_scanout_direct_abi.h"
 #include <IOKit/IODeviceMemory.h>
+#include "phxagdc_lut.h"
+#include "phx_iop_release.h"
+#include "strix_pipe_color_abi.h"
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
 #ifndef NMX_ACCEL
@@ -1000,10 +1004,48 @@ public:
     unsigned int        getPixelFormat() const;
     unsigned int        getSurfaceID() const;
 };
+struct NVAccelColorMatrixRaw {
+    uint32_t words[12];
+};
+struct NVAccelColorMatrixArgsRaw {
+    uint64_t fields[3];
+};
+class IOAccelDisplayPipeGammaTable2 {
+public:
+    uint32_t getTableCount() const;
+};
+class IOAccelDisplayPipePostCSCGammaVID {
+public:
+    uint32_t getPlane() const;
+    uint64_t getType() const;
+    uint64_t getFormat() const;
+    uint64_t getConfigurationID() const;
+    uint64_t getSize() const;
+    const void *getData() const;
+};
+class IOAccelDisplayPipePreCSCLinearizationVID {
+public:
+    uint32_t getPlane() const;
+    uint64_t getType() const;
+    uint64_t getFormat() const;
+    uint64_t getConfigurationID() const;
+    uint64_t getSize() const;
+    const void *getData() const;
+};
 class IOAccelDisplayPipeTransaction2 {
 public:
     IOSurface *getPlaneIOSurface(unsigned int, unsigned int) const;
     OSObject  *getPlaneResource(unsigned int, unsigned int) const;
+    uint32_t getTransactionID() const;
+    uint64_t getTransactionDirtyBits() const;
+    uint32_t getTransactionOptions() const;
+    IOAccelDisplayPipeGammaTable2 *getPlaneGammaTable(unsigned int) const;
+    NVAccelColorMatrixRaw getPipeColorMatrix() const;
+    NVAccelColorMatrixArgsRaw getPipeColorMatrixArgs() const;
+    IOAccelDisplayPipeGammaTable2 *getPipePreGammaTable() const;
+    IOAccelDisplayPipeGammaTable2 *getPipePostGammaTable() const;
+    IOAccelDisplayPipePreCSCLinearizationVID *getPipePreCSCLinearizationVID() const;
+    IOAccelDisplayPipePostCSCGammaVID *getPipePostCSCGammaVID() const;
 };
 
 static int    gNvIop = 0;
@@ -1021,6 +1063,7 @@ static IOService *gPhxBringupSvc;
 static volatile SInt32 gPhxBringupProbed;
 static volatile SInt32 gPhxBringupHasV3;
 static volatile SInt32 gPhxBringupHasPipe;
+static volatile SInt32 gPhxBringupHasDirect;
 
 struct PhxScanArgsV3 {
     uint32_t magic, n;
@@ -1071,6 +1114,7 @@ static IOService *nvAccelFindBringup(IOService *fb)
         found->retain();
         if (foundBuild >= 71) __atomic_store_n(&gPhxBringupHasV3, 1, __ATOMIC_RELEASE);
         if (foundBuild >= 77) __atomic_store_n(&gPhxBringupHasPipe, 1, __ATOMIC_RELEASE);
+        if (foundBuild >= 85) __atomic_store_n(&gPhxBringupHasDirect, 1, __ATOMIC_RELEASE);
         if (!OSCompareAndSwapPtr(nullptr, found, (void *volatile *)&gPhxBringupSvc))
             found->release();
     }
@@ -1308,7 +1352,24 @@ static inline int nvHeadPipelineMode(unsigned head_idx)
         return 0;
     return pipeMode;
 }
-static SInt64 gCntIopPipeline, gCntIopAsyncSdma;
+static SInt64 gCntIopPipeline, gCntIopAsyncSdma, gCntIopDirectFlips;
+// Release mode (phx_iop_release.h). debug.nvaccel_iop_release: 0 = legacy completion everywhere, 1 (default) =
+// release mode only while the hardware LUT gate is on (debug.phxagdc_lut; the default boot keeps it off and so keeps
+// the legacy path untouched), 2 = release mode on every async SDMA frame. The pipe sees two surfaces alternating in
+// both boots (two alternating surface IDs in the default path), so surface rotation cannot pick the mode.
+// rel_pace: at most one completion per VBL interval. rel_fence: the worker re-reads the GPU submission count right
+// before the copy and waits for WindowServer's work up to it (not only up to the count at performTransaction).
+// rel_early (default 1): complete once the copies before this frame's have finished (phxRelNeedGen) - the surface
+// that completion hands back has then been read - instead of waiting for this frame's own copy (0, strict copy-wait
+// model: 60-93 fps against 111-120).
+static int gIopRelease = 1;
+static int gIopRelPace = 1;
+static int gIopRelFence = 1;
+static int gIopRelEarly = 1;
+static volatile SInt32 gRelPend[kNvMaxFB];
+static uint64_t gRelNeedGen[kNvMaxFB];
+static uint64_t gRelLastSeq[kNvMaxFB], gRelLastAbs[kNvMaxFB];
+static SInt64 gCntRelFrames, gCntRelDone, gCntRelWaitCopy, gCntRelWaitVbl, gCntRelLate, gCntRelSameVbl, gCntRelFenceBump;
 // Round 60: an asynchronous copy's frame completes on the VBL tick after the copy finished, as a synchronous one does.
 // The latch used to be taken when the copy was handed to the worker; a copy that crossed a tick then completed as soon as
 // the worker finished, one tick before its flip could latch - WindowServer presented two frames within one refresh
@@ -1325,7 +1386,10 @@ static bool nvAccelSdmaAsyncBusy(const void *pipe);
 static bool nvAccelSdmaOverlapBlocked(const void *pipe, bool *isOverlapOut);
 static void nvAccelSdmaOverlapClear(const void *pipe);
 static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMemoryDescriptor *md,
-                                  unsigned w, unsigned h, unsigned pitch, const void *srcKva, bool overlapMode);
+                                  unsigned w, unsigned h, unsigned pitch, const void *srcKva, bool overlapMode,
+                                  bool relFence, uint32_t surfId, uint32_t directFlags,
+                                  uint64_t *genOut, bool *freshOut);
+static uint64_t nvAccelSdmaFinishGen(unsigned head);
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
     if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
@@ -1333,6 +1397,30 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
     NVAccel *accelObj = NVAccel::gAccel;
     if (accelObj) accelObj->pipeFramebuffer(this, &head_idx);
     if (head_idx >= kNvMaxFB) head_idx = 0u;
+    if (__atomic_load_n(&gRelPend[head_idx], __ATOMIC_ACQUIRE)) {
+        struct PhxRelIn relIn;
+        relIn.myGen = gRelNeedGen[head_idx];
+        relIn.finishGen = nvAccelSdmaFinishGen(head_idx);
+        relIn.seqNow = nvHeadVblSeq(head_idx);
+        relIn.lastSeq = gRelLastSeq[head_idx];
+        relIn.nowAbs = mach_absolute_time();
+        relIn.lastAbs = gRelLastAbs[head_idx];
+        relIn.frameAbs = nvHeadFrameAbs(head_idx);
+        relIn.pace = gIopRelPace;
+        relIn.vsync = gIopVsync;
+        const int verdict = phxRelDecide(&relIn);
+        if (verdict == PHX_REL_WAIT_COPY) { OSAddAtomic64(1, &gCntRelWaitCopy); return false; }
+        if (verdict == PHX_REL_WAIT_VBL) { OSAddAtomic64(1, &gCntRelWaitVbl); return false; }
+        if (verdict == PHX_REL_DONE_LATE) OSAddAtomic64(1, &gCntRelLate);
+        gRelLastSeq[head_idx] = relIn.seqNow;
+        gRelLastAbs[head_idx] = relIn.nowAbs;
+        __atomic_store_n(&gRelPend[head_idx], 0, __ATOMIC_RELEASE);
+        nvAccelSdmaOverlapClear(this);
+        (void)nvAccelSdmaAsyncTakeDone(this);
+        fIopVblSeq = 0;
+        OSAddAtomic64(1, &gCntRelDone);
+        return true;
+    }
     bool overlap = false;
     if (nvAccelSdmaOverlapBlocked(this, &overlap)) {
         OSAddAtomic64(1, &gCntIopOverlapBackpress);
@@ -1368,6 +1456,246 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
 static void nvAccelIopHome(IOService *fb, unsigned head);
+static int32_t nvFloatBitsToQ16(uint32_t rawBits)
+{
+    const uint32_t signBit = rawBits >> 31;
+    const int32_t expRaw = (int32_t)((rawBits >> 23) & 0xffu);
+    const uint32_t fracBits = rawBits & 0x7fffffu;
+    if (expRaw == 0) return 0;
+    if (expRaw == 255) return signBit ? -2147483647 : 2147483647;
+    const uint64_t mantissa = (1ull << 23) | (uint64_t)fracBits;
+    const int32_t shiftAmt = expRaw - 127 - 7;
+    uint64_t magVal = 0ull;
+    if (shiftAmt >= 0) {
+        if (shiftAmt >= 31) {
+            magVal = 2147483647ull;
+        } else {
+            magVal = mantissa << (unsigned)shiftAmt;
+            if (magVal > 2147483647ull) magVal = 2147483647ull;
+        }
+    } else {
+        const unsigned rightShift = (unsigned)(-shiftAmt);
+        if (rightShift >= 64u) {
+            magVal = 0ull;
+        } else {
+            magVal = (mantissa + (1ull << (rightShift - 1u))) >> rightShift;
+        }
+    }
+    const int32_t signedVal = (int32_t)magVal;
+    return signBit ? -signedVal : signedVal;
+}
+
+static uint32_t nvFnv1aBytes(const uint8_t *bufPtr, size_t byteLen)
+{
+    uint32_t hashVal = 2166136261u;
+    for (size_t byteIdx = 0; byteIdx < byteLen; byteIdx++) {
+        hashVal ^= (uint32_t)bufPtr[byteIdx];
+        hashVal *= 16777619u;
+    }
+    return hashVal;
+}
+
+static void nvSummarizeGammaTable(const IOAccelDisplayPipeGammaTable2 *gammaObj, PhxGammaSummary *summaryOut)
+{
+    if (!gammaObj || !summaryOut) return;
+    const uint8_t *objBytes = reinterpret_cast<const uint8_t *>(gammaObj);
+    const uint8_t *rawData = *reinterpret_cast<const uint8_t *const *>(objBytes + 0x10u);
+    const uint64_t rawBytes = *reinterpret_cast<const uint64_t *>(objBytes + 0x18u);
+    if (!rawData || rawBytes < 16ull) return;
+    const uint32_t tableCount = gammaObj->getTableCount();
+    const uint32_t headerCount = *reinterpret_cast<const uint32_t *>(rawData);
+    if (tableCount == 0u || tableCount != headerCount || tableCount > 4096u) return;
+    if (rawBytes < 16ull + (uint64_t)tableCount * 16ull) return;
+    summaryOut->valid = 1u;
+    summaryOut->entryCount = tableCount;
+    // The header's min/max (+8/+0xc) can read 0 or garbage on macOS 26, so min/max come from the entries
+    // themselves and the identity test no longer depends on them (post_g_ident used to stay 0).
+    int32_t minQ16 = 2147483647, maxQ16 = -2147483647;
+    uint32_t minBits = 0u, maxBits = 0u;
+    int32_t maxDiff = 0;
+    const uint32_t denom = (tableCount > 1u) ? (tableCount - 1u) : 1u;
+    for (uint32_t entryIdx = 0u; entryIdx < tableCount; entryIdx++) {
+        const uint32_t *entryPtr = reinterpret_cast<const uint32_t *>(rawData + 16u + (size_t)entryIdx * 16u);
+        const int32_t idealQ16 = (int32_t)(((uint64_t)entryIdx * 65536ull + (denom / 2u)) / denom);
+        for (unsigned chIdx = 0u; chIdx < 3u; chIdx++) {
+            const int32_t valQ16 = nvFloatBitsToQ16(entryPtr[chIdx]);
+            if (valQ16 < minQ16) { minQ16 = valQ16; minBits = entryPtr[chIdx]; }
+            if (valQ16 > maxQ16) { maxQ16 = valQ16; maxBits = entryPtr[chIdx]; }
+            int32_t diffVal = valQ16 - idealQ16;
+            if (diffVal < 0) diffVal = -diffVal;
+            if (diffVal > maxDiff) maxDiff = diffVal;
+        }
+    }
+    summaryOut->minBits = minBits;
+    summaryOut->maxBits = maxBits;
+    summaryOut->minQ16 = minQ16;
+    summaryOut->maxQ16 = maxQ16;
+    summaryOut->maxDiffQ16 = maxDiff;
+    summaryOut->isIdentity = (maxDiff <= 256) ? 1u : 0u;
+    const size_t hashBytes = (size_t)tableCount * 16u;
+    summaryOut->fnvHash = nvFnv1aBytes(rawData + 16u, hashBytes);
+    const uint32_t sampleIdx[5] = {
+        0u,
+        tableCount / 4u,
+        tableCount / 2u,
+        (tableCount * 3u) / 4u,
+        tableCount - 1u
+    };
+    for (unsigned slotIdx = 0u; slotIdx < 5u; slotIdx++) {
+        const uint32_t *entryPtr = reinterpret_cast<const uint32_t *>(rawData + 16u + (size_t)sampleIdx[slotIdx] * 16u);
+        summaryOut->sampleRedQ16[slotIdx] = nvFloatBitsToQ16(entryPtr[0]);
+        summaryOut->sampleGreenQ16[slotIdx] = nvFloatBitsToQ16(entryPtr[1]);
+        summaryOut->sampleBlueQ16[slotIdx] = nvFloatBitsToQ16(entryPtr[2]);
+    }
+}
+
+template <typename VidClass>
+static void nvSummarizeVidObj(const VidClass *vidObj, PhxVidSummary *summaryOut)
+{
+    if (!vidObj || !summaryOut) return;
+    const uint8_t *objBytes = reinterpret_cast<const uint8_t *>(vidObj);
+    summaryOut->valid = 1u;
+    summaryOut->planeIndex = vidObj->getPlane();
+    summaryOut->vidType = vidObj->getType();
+    summaryOut->vidFormat = vidObj->getFormat();
+    summaryOut->configId = vidObj->getConfigurationID();
+    summaryOut->dataBytes = vidObj->getSize();
+    summaryOut->minBits = *reinterpret_cast<const uint32_t *>(objBytes + 0x28u);
+    summaryOut->maxBits = *reinterpret_cast<const uint32_t *>(objBytes + 0x2cu);
+    summaryOut->minQ16 = nvFloatBitsToQ16(summaryOut->minBits);
+    summaryOut->maxQ16 = nvFloatBitsToQ16(summaryOut->maxBits);
+    const void *dataPtr = vidObj->getData();
+    if (dataPtr && summaryOut->dataBytes > 0ull) {
+        const uint8_t *rawBytes = reinterpret_cast<const uint8_t *>(dataPtr);
+        const size_t hashLimit = (summaryOut->dataBytes > 16384ull) ? 16384u : (size_t)summaryOut->dataBytes;
+        summaryOut->fnvHash = nvFnv1aBytes(rawBytes, hashLimit);
+        for (unsigned wordIdx = 0u; wordIdx < 4u; wordIdx++) {
+            if ((uint64_t)(wordIdx + 1u) * 4ull <= summaryOut->dataBytes) {
+                summaryOut->firstWords[wordIdx] = *reinterpret_cast<const uint32_t *>(rawBytes + (size_t)wordIdx * 4u);
+            }
+        }
+    }
+}
+
+// The pipe colour CoreDisplay asks for once the LUT capability is answered goes to the framebuffer
+// (StrixAMDFB "strixSetPipeColor": DPP0 CM GAMUT_REMAP / GAMCOR). CoreDisplay sends only what changed, so the whole
+// current state is kept per head and sent each time the post gamma or the matrix changes. Off (not even looked at)
+// unless debug.phxagdc_lut is on.
+static StrixPipeColorV1 gPipeColor[kNvMaxFB];
+static SInt64 gCntPipeColorSent, gCntPipeColorRefused;
+static void nvPipeColorIdentity(StrixPipeColorV1 *pc, unsigned headIndex)
+{
+    bzero(pc, sizeof *pc);
+    pc->magic = STRIX_PIPE_COLOR_MAGIC;
+    pc->size = (uint32_t)sizeof *pc;
+    pc->head = headIndex;
+    pc->matrixQ16[0] = pc->matrixQ16[5] = pc->matrixQ16[10] = 65536;
+    for (unsigned i = 0; i < STRIX_PIPE_COLOR_LUT_N; i++)
+        pc->lutQ16[0][i] = pc->lutQ16[1][i] = pc->lutQ16[2][i] = (int32_t)((i * 65536u + 127u) / 255u);
+}
+static bool nvPipeColorLoadLut(const IOAccelDisplayPipeGammaTable2 *gammaObj, StrixPipeColorV1 *pc)
+{
+    if (!gammaObj) return false;
+    const uint8_t *objBytes = reinterpret_cast<const uint8_t *>(gammaObj);
+    const uint8_t *rawData = *reinterpret_cast<const uint8_t *const *>(objBytes + 0x10u);
+    const uint64_t rawBytes = *reinterpret_cast<const uint64_t *>(objBytes + 0x18u);
+    if (!rawData || rawBytes < 16ull) return false;
+    const uint32_t tableCount = gammaObj->getTableCount();
+    if (tableCount < 2u || tableCount > 4096u || tableCount != *reinterpret_cast<const uint32_t *>(rawData)) return false;
+    if (rawBytes < 16ull + (uint64_t)tableCount * 16ull) return false;
+    for (unsigned outIdx = 0; outIdx < STRIX_PIPE_COLOR_LUT_N; outIdx++) {
+        const uint64_t posQ16 = ((uint64_t)outIdx * (tableCount - 1u) * 65536ull) / 255ull;
+        const uint32_t lo = (uint32_t)(posQ16 >> 16), frac = (uint32_t)(posQ16 & 0xffffu);
+        const uint32_t hi = (lo + 1u < tableCount) ? lo + 1u : lo;
+        const uint32_t *ea = reinterpret_cast<const uint32_t *>(rawData + 16u + (size_t)lo * 16u);
+        const uint32_t *eb = reinterpret_cast<const uint32_t *>(rawData + 16u + (size_t)hi * 16u);
+        for (unsigned ch = 0; ch < 3u; ch++) {
+            const int64_t a = nvFloatBitsToQ16(ea[ch]), b = nvFloatBitsToQ16(eb[ch]);
+            pc->lutQ16[ch][outIdx] = (int32_t)((a * (int64_t)(65536u - frac) + b * (int64_t)frac + 32768) >> 16);
+        }
+    }
+    return true;
+}
+static void nvAccelPipeColorTxn(IOAccelDisplayPipeTransaction2 *txnPtr, unsigned headIndex, IOService *fb, uint64_t dirtyBits)
+{
+    if (!fb || headIndex >= kNvMaxFB || !phxAgdcLutActive()) return;
+    if ((dirtyBits & (PHXAGDC_DIRTY_POST_GAMMA | PHXAGDC_DIRTY_COLOR_MATRIX)) == 0ull) return;
+    StrixPipeColorV1 *pc = &gPipeColor[headIndex];
+    if (pc->magic != STRIX_PIPE_COLOR_MAGIC) nvPipeColorIdentity(pc, headIndex);
+    if (dirtyBits & PHXAGDC_DIRTY_COLOR_MATRIX) {
+        NVAccelColorMatrixRaw rawMat = txnPtr->getPipeColorMatrix();
+        for (unsigned cellIdx = 0u; cellIdx < 12u; cellIdx++) pc->matrixQ16[cellIdx] = nvFloatBitsToQ16(rawMat.words[cellIdx]);
+        pc->flags |= STRIX_PIPE_COLOR_F_MATRIX;
+    }
+    if (dirtyBits & PHXAGDC_DIRTY_POST_GAMMA) {
+        if (nvPipeColorLoadLut(txnPtr->getPipePostGammaTable(), pc)) {
+            pc->flags |= STRIX_PIPE_COLOR_F_LUT;
+        } else {
+            const uint32_t keepFlags = pc->flags & STRIX_PIPE_COLOR_F_MATRIX;
+            int32_t keepMat[12];
+            for (unsigned i = 0; i < 12u; i++) keepMat[i] = pc->matrixQ16[i];
+            nvPipeColorIdentity(pc, headIndex);
+            for (unsigned i = 0; i < 12u; i++) pc->matrixQ16[i] = keepMat[i];
+            pc->flags = keepFlags;
+        }
+    }
+    pc->txnId = txnPtr->getTransactionID();
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy("strixSetPipeColor");
+    const IOReturn r = sym ? fb->callPlatformFunction(sym, false, pc, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+    if (sym) sym->release();
+    OSAddAtomic64(1, r == kIOReturnSuccess ? &gCntPipeColorSent : &gCntPipeColorRefused);
+}
+
+static void nvAccelInspectColorTxn(IOAccelDisplayPipeTransaction2 *txnPtr, unsigned headIndex, bool hasSurface, IOService *fb)
+{
+    if (!txnPtr) return;
+    const uint64_t dirtyBits = txnPtr->getTransactionDirtyBits();
+    phxAgdcRecordTxnTotals((uint32_t)headIndex, dirtyBits, hasSurface ? 1u : 0u);
+    nvAccelPipeColorTxn(txnPtr, headIndex, fb, dirtyBits);
+    if (!phxAgdcLutTraceEnabled()) return;
+    if ((dirtyBits & PHXAGDC_DIRTY_COLOR_ALL) == 0ull) return;
+    PhxAgdcTxnColorSnapshot snapLocal;
+    bzero(&snapLocal, sizeof snapLocal);
+    snapLocal.headIndex = (uint32_t)headIndex;
+    snapLocal.txnId = txnPtr->getTransactionID();
+    snapLocal.txnOptions = txnPtr->getTransactionOptions();
+    snapLocal.hasSurface = hasSurface ? 1u : 0u;
+    snapLocal.dirtyBits = dirtyBits;
+    if (dirtyBits & PHXAGDC_DIRTY_PLANE0_GAMMA) {
+        nvSummarizeGammaTable(txnPtr->getPlaneGammaTable(0u), &snapLocal.planeGamma);
+    }
+    if (dirtyBits & PHXAGDC_DIRTY_PRE_GAMMA) {
+        nvSummarizeGammaTable(txnPtr->getPipePreGammaTable(), &snapLocal.preGamma);
+    }
+    if (dirtyBits & PHXAGDC_DIRTY_POST_GAMMA) {
+        nvSummarizeGammaTable(txnPtr->getPipePostGammaTable(), &snapLocal.postGamma);
+    }
+    if (dirtyBits & PHXAGDC_DIRTY_COLOR_MATRIX) {
+        NVAccelColorMatrixRaw rawMat = txnPtr->getPipeColorMatrix();
+        NVAccelColorMatrixArgsRaw rawArgs = txnPtr->getPipeColorMatrixArgs();
+        snapLocal.matrix.valid = 1u;
+        uint32_t identFlag = 1u;
+        for (unsigned cellIdx = 0u; cellIdx < 12u; cellIdx++) {
+            snapLocal.matrix.rawWords[cellIdx] = rawMat.words[cellIdx];
+            snapLocal.matrix.cellsQ16[cellIdx] = nvFloatBitsToQ16(rawMat.words[cellIdx]);
+            const int32_t targetVal = (cellIdx == 0u || cellIdx == 5u || cellIdx == 10u) ? 65536 : 0;
+            int32_t deltaVal = snapLocal.matrix.cellsQ16[cellIdx] - targetVal;
+            if (deltaVal < 0) deltaVal = -deltaVal;
+            if (deltaVal > 256) identFlag = 0u;
+        }
+        snapLocal.matrix.isIdentity = identFlag;
+        for (unsigned argIdx = 0u; argIdx < 3u; argIdx++) {
+            snapLocal.matrix.argsWords[argIdx] = rawArgs.fields[argIdx];
+        }
+    }
+    if (dirtyBits & PHXAGDC_DIRTY_PRE_CSC_LIN_VID) {
+        nvSummarizeVidObj(txnPtr->getPipePreCSCLinearizationVID(), &snapLocal.preLinVid);
+    }
+    if (dirtyBits & PHXAGDC_DIRTY_POST_CSC_GAM_VID) {
+        nvSummarizeVidObj(txnPtr->getPipePostCSCGammaVID(), &snapLocal.postGammaVid);
+    }
+    phxAgdcRecordColorSnapshot(&snapLocal);
+}
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1379,6 +1707,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
+    nvAccelInspectColorTxn(txn, head, s != nullptr || ro != nullptr, fb);
+    if (__atomic_load_n(&gRelPend[head], __ATOMIC_ACQUIRE))
+        __atomic_store_n(&gRelPend[head], 0, __ATOMIC_RELEASE);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false, pass10 = false;
@@ -1485,7 +1816,17 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     const bool wantAsync = (pipeMode == 2 || pipeMode == 3) && __atomic_load_n(&gIopGpuShown[head], __ATOMIC_ACQUIRE);
     if (gIopGpuCopy && gpuSrc && pitch == q.pitch && wantAsync && !gIopBench && !needFmtSwitch) {
         const uint64_t vblBefore = nvHeadVblSeq(head);
-        if (nvAccelSdmaAsyncStart(this, fb, head, gpuSrc, w, h, pitch, (const void *)src, pipeMode == 3)) {
+        const bool relOn = phxRelWanted(gIopRelease, phxAgdcLutActive()) != 0;
+        const uint32_t directSurfId = s ? (uint32_t)s->getSurfaceID() : 0u;
+        const bool directEligible = (head == 0u) && phxAgdcLutActive() &&
+                                    pass10 && gIopScanBpc[0] == 10 && !needFmtSwitch &&
+                                    directSurfId != 0u && w == q.width && h == q.height && pitch == q.pitch;
+        const uint32_t directFlags = directEligible ? (PHX_FLIPDIR_F_10BIT | PHX_FLIPDIR_F_NOTE_SID) : 0u;
+        uint64_t relGen = 0;
+        bool relFresh = false;
+        if (nvAccelSdmaAsyncStart(this, fb, head, gpuSrc, w, h, pitch, (const void *)src, pipeMode == 3,
+                                  relOn && gIopRelFence, directSurfId, directFlags,
+                                  relOn ? &relGen : nullptr, &relFresh)) {
             if (pass10 && gIopScanBpc[head] == 10) OSAddAtomic64(1, &gCntIop10);
             bool useGrace = false;
             const uint64_t vblLast = nvHeadVblLastAbs(head);
@@ -1502,6 +1843,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             gIopLastSubmitVbl[head] = vblBefore;
             fIopVblSeq = useGrace ? 0 : vblBefore;
             if (useGrace) OSAddAtomic64(1, &gCntIopLateGrace);
+            if (relOn && relGen) {
+                // completes when this copy has read the surface (isTransactionComplete), not on the next tick
+                fIopVblSeq = 0;
+                if (vblBefore && vblBefore == gRelLastSeq[head]) OSAddAtomic64(1, &gCntRelSameVbl);
+                gRelNeedGen[head] = phxRelNeedGen(relGen, relFresh ? 1 : 0, gIopRelEarly);
+                __atomic_store_n(&gRelPend[head], 1, __ATOMIC_RELEASE);
+                OSAddAtomic64(1, &gCntRelFrames);
+            }
             OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
             OSAddAtomic64(1, &gCntIopOk);
             OSAddAtomic64(1, &gCntIopOkHead[head]);
@@ -1736,6 +2085,7 @@ SYSCTL_UINT(_debug, OID_AUTO, nvaccel_iop_pipeline_disable_mask, CTLFLAG_RW | CT
             "per-head bitmask disabling async SDMA pipeline after a head-local error");
 NVACCEL_CNT(nvaccel_iop_pipeline_frames, gCntIopPipeline, "frames completed via VBL-paced early completion (mode 1)");
 NVACCEL_CNT(nvaccel_iop_async_sdma, gCntIopAsyncSdma, "frames completed via async SDMA worker (mode 2)");
+NVACCEL_CNT(nvaccel_iop_direct_flips, gCntIopDirectFlips, "Pipe 0 frames flipped directly from carve-out slots without SDMA");
 NVACCEL_CNT(nvaccel_iop_async_cross, gCntIopAsyncCross, "async SDMA copies that finished on a later VBL tick than they were handed over on (mode 2)");
 NVACCEL_CNT(nvaccel_iop_overlap_frames, gCntIopOverlap, "r135: frames dispatched on overlapped 1-frame async SDMA pipeline (mode 3)");
 NVACCEL_CNT(nvaccel_iop_overlap_backpress, gCntIopOverlapBackpress, "r135: completion checks held back while previous frame SDMA was still in flight (mode 3)");
@@ -1747,6 +2097,23 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_late_grace_us, CTLFLAG_RW | CTLFLAG_LOC
 NVACCEL_CNT(nvaccel_iop_late_grace_n, gCntIopLateGrace, "r136: frames granted post-VBL grace completion in mode 3");
 NVACCEL_CNT(nvaccel_iop_vsync_waits,  gCntIopVsyncWaits,  "completion checks answered 'not yet' (the frame waits for its tick)");
 NVACCEL_CNT(nvaccel_iop_vsync_late,   gCntIopVsyncLate,   "frames completed past two refreshes without a tick");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_release, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRelease, 0,
+           "0 = legacy completion (next VBL tick), 1 = release mode while debug.phxagdc_lut is on (default), 2 = release mode always");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_rel_pace, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRelPace, 0,
+           "release mode completes at most one frame per VBL interval (1, default)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_rel_fence, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRelFence, 0,
+           "release mode re-reads the GPU submission count just before the copy (1, default)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_rel_early, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRelEarly, 0,
+           "1 = release mode completes once the copies before this frame's have finished (default), 0 = once its own copy has");
+NVACCEL_CNT(nvaccel_iop_rel_frames,     gCntRelFrames,    "frames handed to the SDMA worker in release mode");
+NVACCEL_CNT(nvaccel_iop_rel_done,       gCntRelDone,      "release-mode transactions completed");
+NVACCEL_CNT(nvaccel_iop_rel_wait_copy,  gCntRelWaitCopy,  "release-mode completion checks held: the copy had not finished reading the surface");
+NVACCEL_CNT(nvaccel_iop_rel_wait_vbl,   gCntRelWaitVbl,   "release-mode completion checks held: a frame already completed in this VBL interval");
+NVACCEL_CNT(nvaccel_iop_rel_late,       gCntRelLate,      "release-mode completions past two refreshes without a tick");
+NVACCEL_CNT(nvaccel_iop_rel_same_vbl,   gCntRelSameVbl,   "release-mode frames performed in the VBL interval of the previous completion");
+NVACCEL_CNT(nvaccel_iop_rel_fence_bump, gCntRelFenceBump, "release-mode copies whose GPU wait target grew between performTransaction and the copy");
+NVACCEL_CNT(nvaccel_pipe_color_sent,    gCntPipeColorSent,    "pipe colour states the framebuffer took (strixSetPipeColor)");
+NVACCEL_CNT(nvaccel_pipe_color_refused, gCntPipeColorRefused, "pipe colour states the framebuffer refused");
 static int    gIopFlip = 0;
 static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopFlip, 0, "1 = scan the composited IOSurface out of its own VRAM (no copy)");
@@ -1912,6 +2279,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_pipeline_disable_mask);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_pipeline_frames);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_sdma);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_direct_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_cross);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_overlap_frames);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_overlap_backpress);
@@ -1919,6 +2287,13 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_vsync);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_vsync_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late_grace_us); sysctl_register_oid(&sysctl__debug_nvaccel_iop_late_grace_n);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_vsync_late);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_release);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_pace);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_fence);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_frames);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_early);
+    sysctl_register_oid(&sysctl__debug_nvaccel_pipe_color_sent); sysctl_register_oid(&sysctl__debug_nvaccel_pipe_color_refused);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_done);   sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_wait_copy);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_wait_vbl); sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_late);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_same_vbl); sysctl_register_oid(&sysctl__debug_nvaccel_iop_rel_fence_bump);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_novram); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_stale);
@@ -2547,9 +2922,18 @@ struct NVSdmaAsync {
     volatile uint64_t needGen;
     volatile SInt32 curTxnOverlap;
     volatile SInt32 inCallback;
+    int relFence, nrelFence;        // re-read the GPU submission count right before this copy
+    uint32_t surfId, nsurfId;       // IOSurface ID for Pipe 0 direct carve-out flip
+    uint32_t directFlags, ndirectFlags;
 };
 static NVSdmaAsync gSdmaAs[kNvMaxFB];
 static IOLock *gSdmaAsLock;
+
+static uint64_t nvAccelSdmaFinishGen(unsigned head)
+{
+    if (head >= kNvMaxFB) return 0;
+    return __atomic_load_n(&gSdmaAs[head].finishGen, __ATOMIC_ACQUIRE);
+}
 
 static bool nvAccelSdmaAsyncBusy(const void *pipe)
 {
@@ -2630,42 +3014,89 @@ static void nvAccelSdmaWorkerEntry(void *p0, wait_result_t)
     for (;;) {
         IOMemoryDescriptor *md = nullptr;
         IOService *fb = nullptr;
-        unsigned h = 0, pitch = 0;
+        unsigned w = 0, h = 0, pitch = 0;
         uint64_t t0 = 0, startSeq = 0, targetSeq = 0, gen = 0;
         int32_t wsPid = 0;
         uint32_t seqFlags = 0;
+        int relFence = 0;
+        uint32_t surfId = 0, directFlags = 0;
         IOLockLock(gSdmaAsLock);
         while (!e->md)
             IOLockSleep(gSdmaAsLock, (event_t)&e->workEvt, THREAD_UNINT);
         md = e->md; e->md = nullptr;
         fb = e->fb;
-        h = e->h; pitch = e->pitch;
+        w = e->w; h = e->h; pitch = e->pitch;
         t0 = e->t0; startSeq = e->startSeq;
         wsPid = e->wsPid; seqFlags = e->seqFlags; targetSeq = e->targetSeq; gen = e->gen;
+        relFence = e->relFence;
+        surfId = e->surfId; directFlags = e->directFlags;
         IOLockUnlock(gSdmaAsLock);
       again:
         const unsigned long long fbytes = (unsigned long long)h * pitch;
-        PhxScanArgsV3 args;
-        bzero(&args, sizeof args);
-        args.magic = __atomic_load_n(&gPhxBringupHasV3, __ATOMIC_ACQUIRE) ? 0x33415350u : 0x32415350u;
-        args.callerPid = wsPid;
-        args.flags = seqFlags;
-        args.targetSeq = targetSeq;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy("phxGpuCopy");
-        const IOReturn gr = sym ? fb->callPlatformFunction(sym, false, md, (void *)(uintptr_t)fbytes, &args, (void *)(uintptr_t)head_idx) : kIOReturnNoMemory;
-        if (sym) sym->release();
+        bool didDirectFlip = false;
+        IOReturn gr = kIOReturnError;
+        if (head_idx == 0u && directFlags != 0u && surfId != 0u) {
+            IOService *bringup = nvAccelFindBringup(fb);
+            if (bringup && __atomic_load_n(&gPhxBringupHasDirect, __ATOMIC_ACQUIRE)) {
+                PhxScanFlipDirectArgs dargs;
+                bzero(&dargs, sizeof(dargs));
+                dargs.magic = PHX_SCANOUT_DIRECT_MAGIC;
+                dargs.abi_version = PHX_SCANOUT_DIRECT_ABI_VER;
+                dargs.pipe_idx = PHX_SCANOUT_DIRECT_PIPE;
+                dargs.surface_id = surfId;
+                dargs.width = w;
+                dargs.height = h;
+                dargs.pitch = pitch;
+                dargs.flags = directFlags | (seqFlags ? PHX_FLIPDIR_F_HAS_SEQ : 0u);
+                dargs.caller_pid = wsPid;
+                dargs.flipped_slot = PHX_SCANOUT_DIRECT_SLOT_INVALID;
+                dargs.bytes = fbytes;
+                dargs.target_seq = targetSeq;
+                const OSSymbol *dsym = OSSymbol::withCStringNoCopy(PHX_PF_SCANOUT_FLIP_DIRECT);
+                const IOReturn dr = dsym ? bringup->callPlatformFunction(dsym, false, &dargs, nullptr, nullptr, nullptr)
+                                         : kIOReturnNoMemory;
+                if (dsym) dsym->release();
+                if (dr == kIOReturnSuccess && (dargs.result_flags & PHX_FLIPDIR_R_FLIPPED)) {
+                    didDirectFlip = true;
+                    gr = kIOReturnSuccess;
+                }
+            }
+        }
+        if (!didDirectFlip) {
+            if (relFence && seqFlags) {
+                uint64_t seqNow = 0;
+                if (nvAccelQueryGpuSeq(fb, &seqNow) && seqNow > targetSeq) {
+                    targetSeq = seqNow;
+                    OSAddAtomic64(1, &gCntRelFenceBump);
+                }
+            }
+            PhxScanArgsV3 args;
+            bzero(&args, sizeof args);
+            args.magic = __atomic_load_n(&gPhxBringupHasV3, __ATOMIC_ACQUIRE) ? 0x33415350u : 0x32415350u;
+            args.callerPid = wsPid;
+            args.flags = seqFlags;
+            args.targetSeq = targetSeq;
+            const OSSymbol *sym = OSSymbol::withCStringNoCopy("phxGpuCopy");
+            gr = sym ? fb->callPlatformFunction(sym, false, md, (void *)(uintptr_t)fbytes, &args, (void *)(uintptr_t)head_idx) : kIOReturnNoMemory;
+            if (sym) sym->release();
+        }
         md->release();
 
         const bool ok = (gr == kIOReturnSuccess);
         const bool extBusySkip = (head_idx == 1u && gr == kIOReturnBusy);
-        OSAddAtomic64(1, ok ? &gCntIopGpuCopies : gr == kIOReturnBusy ? &gCntIopGpuBusy : &gCntIopGpuFail);
-        if (ok) {
+        if (didDirectFlip) {
             if (head_idx < kNvMaxFB) __atomic_store_n(&gIopGpuShown[head_idx], true, __ATOMIC_RELEASE);
-            OSAddAtomic64(1, &gCntIopAsyncSdma);
-        } else if (!extBusySkip && gr != kIOReturnBusy && gr != kIOReturnNotReady && head_idx < kNvMaxFB) {
-            const int headMode = nvHeadPipelineMode(head_idx);
-            if (headMode == 2 || headMode == 3)
-                OSBitOrAtomic(1u << head_idx, &gIopPipelineDisableMask);
+            OSAddAtomic64(1, &gCntIopDirectFlips);
+        } else {
+            OSAddAtomic64(1, ok ? &gCntIopGpuCopies : gr == kIOReturnBusy ? &gCntIopGpuBusy : &gCntIopGpuFail);
+            if (ok) {
+                if (head_idx < kNvMaxFB) __atomic_store_n(&gIopGpuShown[head_idx], true, __ATOMIC_RELEASE);
+                OSAddAtomic64(1, &gCntIopAsyncSdma);
+            } else if (!extBusySkip && gr != kIOReturnBusy && gr != kIOReturnNotReady && head_idx < kNvMaxFB) {
+                const int headMode = nvHeadPipelineMode(head_idx);
+                if (headMode == 2 || headMode == 3)
+                    OSBitOrAtomic(1u << head_idx, &gIopPipelineDisableMask);
+            }
         }
         if (!extBusySkip) {
             uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -2689,8 +3120,10 @@ static void nvAccelSdmaWorkerEntry(void *p0, wait_result_t)
         queued = e->nextMd; e->nextMd = nullptr;
         if (queued) {
             fb = e->fb;
-            h = e->nh; pitch = e->npitch; t0 = e->nt0; startSeq = e->nstartSeq;
+            w = e->nw; h = e->nh; pitch = e->npitch; t0 = e->nt0; startSeq = e->nstartSeq;
             wsPid = e->nwsPid; seqFlags = e->nseqFlags; targetSeq = e->ntargetSeq; gen = e->ngen;
+            relFence = e->nrelFence;
+            surfId = e->nsurfId; directFlags = e->ndirectFlags;
             e->gen = gen;
         } else {
             __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
@@ -2722,7 +3155,9 @@ static bool nvAccelSdmaEnsureWorkerLocked(NVSdmaAsync *e)
 }
 
 static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMemoryDescriptor *md,
-                                  unsigned w, unsigned h, unsigned pitch, const void * /*srcKva*/, bool overlapMode)
+                                  unsigned w, unsigned h, unsigned pitch, const void * /*srcKva*/, bool overlapMode,
+                                  bool relFence, uint32_t surfId, uint32_t directFlags,
+                                  uint64_t *genOut, bool *freshOut)
 {
     if (!pipe || !fb || !md || head >= kNvMaxFB) return false;
     NVSdmaAsync *e = &gSdmaAs[head];
@@ -2755,11 +3190,14 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
             md->retain();
             e->nextMd = md; e->nw = w; e->nh = h; e->npitch = pitch; e->nt0 = nowAbs;
             e->nstartSeq = vblSeq; e->nwsPid = wsPid; e->nseqFlags = seqFlags; e->ntargetSeq = targetSeq; e->ngen = newGen;
+            e->nrelFence = relFence ? 1 : 0;
+            e->nsurfId = surfId; e->ndirectFlags = directFlags;
             __atomic_store_n(&e->needGen, e->gen, __ATOMIC_RELEASE);
             __atomic_store_n(&e->curTxnOverlap, 1, __ATOMIC_RELEASE);
             IOLockUnlock(gSdmaAsLock);
             if (old) { OSAddAtomic64(1, &gCntIopAsyncDrop); old->release(); }
             OSAddAtomic64(1, &gCntIopOverlap);
+            if (genOut) { *genOut = newGen; *freshOut = true; }
             return true;
         }
         if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE)) {
@@ -2775,6 +3213,8 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
         e->pipe = pipe; e->fb = fb; e->md = md;
         e->w = w; e->h = h; e->pitch = pitch; e->t0 = nowAbs;
         e->startSeq = vblSeq; e->wsPid = wsPid; e->seqFlags = seqFlags; e->targetSeq = targetSeq; e->gen = newGen;
+        e->relFence = relFence ? 1 : 0;
+        e->surfId = surfId; e->directFlags = directFlags;
         __atomic_store_n(&e->doneSeq, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&e->needGen, __atomic_load_n(&e->finishGen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         __atomic_store_n(&e->curTxnOverlap, 1, __ATOMIC_RELEASE);
@@ -2782,6 +3222,7 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
         IOLockWakeup(gSdmaAsLock, (event_t)&e->workEvt, true);
         IOLockUnlock(gSdmaAsLock);
         OSAddAtomic64(1, &gCntIopOverlap);
+        if (genOut) { *genOut = newGen; *freshOut = true; }
         return true;
     }
 
@@ -2803,9 +3244,12 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
                 md->retain();
                 e->nextMd = md; e->nw = w; e->nh = h; e->npitch = pitch; e->nt0 = nowAbs;
                 e->nstartSeq = vblSeq; e->nwsPid = wsPid; e->nseqFlags = seqFlags; e->ntargetSeq = targetSeq; e->ngen = newGen;
+                e->nrelFence = relFence ? 1 : 0;
+                e->nsurfId = surfId; e->ndirectFlags = directFlags;
                 __atomic_store_n(&e->curTxnOverlap, 0, __ATOMIC_RELEASE);
                 IOLockUnlock(gSdmaAsLock);
                 if (old) { OSAddAtomic64(1, &gCntIopAsyncDrop); old->release(); }
+                if (genOut) { *genOut = newGen; *freshOut = true; }
                 return true;
             }
             IOLockUnlock(gSdmaAsLock);
@@ -2813,6 +3257,7 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
     }
     IOLockLock(gSdmaAsLock);
     if (__atomic_load_n(&e->busy, __ATOMIC_ACQUIRE)) {
+        if (genOut) { *genOut = e->submitGen; *freshOut = false; }
         IOLockUnlock(gSdmaAsLock);
         OSAddAtomic64(1, &gCntIopAsyncDrop);
         return true;
@@ -2826,11 +3271,14 @@ static bool nvAccelSdmaAsyncStart(void *pipe, IOService *fb, unsigned head, IOMe
     e->pipe = pipe; e->fb = fb; e->md = md;
     e->w = w; e->h = h; e->pitch = pitch; e->t0 = nowAbs;
     e->startSeq = vblSeq; e->wsPid = wsPid; e->seqFlags = seqFlags; e->targetSeq = targetSeq; e->gen = newGen;
+    e->relFence = relFence ? 1 : 0;
+    e->surfId = surfId; e->directFlags = directFlags;
     __atomic_store_n(&e->doneSeq, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->curTxnOverlap, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
     IOLockWakeup(gSdmaAsLock, (event_t)&e->workEvt, true);
     IOLockUnlock(gSdmaAsLock);
+    if (genOut) { *genOut = newGen; *freshOut = true; }
     return true;
 }
 

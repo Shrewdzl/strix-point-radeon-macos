@@ -1,6 +1,26 @@
 #include "../include/StrixAMDFB.hpp"
 #include "../include/StrixHdrToneMap.h"
 #include "../include/StrixPqMath109.h"
+#include "../include/StrixPipeColor.h"
+
+// Pipe colour state (allocated on the first strixSetPipeColor from PhxAccel).
+struct StrixPipeColorState {
+    StrixPipeColorV1 cur;                 // the whole state PhxAccel sent last
+    StrixPipeColor::Decision dec;
+    StrixPipeColor::GamcorPlan plan;
+    uint32_t loadedHash;                  // FNV-1a of the LUT whose plan sits in the GAMCOR RAM selected last
+    bool loaded;                          // GAMCOR selected with that plan
+    bool active;                          // a pipe colour has been received
+    uint32_t gamutWords[6];
+    uint32_t gamcorCtrl;
+};
+static uint32_t spcLutHash(const int32_t lut[3][256])
+{
+    uint32_t h = 2166136261u;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(lut);
+    for (size_t i = 0; i < sizeof(int32_t) * 3u * 256u; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
 // Without HDR signalling the panel caps at its SDR peak whatever the DPCD backlight says (measured 2026-11-08),
 // so HDR mode holds the backlight there and the tone map (include/StrixHdrToneMap.h) is built for that peak.
 static constexpr uint32_t kHdrModeMillinits = DCN35::OLED_MAX_SDR_MILLINITS;
@@ -220,6 +240,66 @@ SYSCTL_PROC(_debug, OID_AUTO, strix_wake_refresh,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, strix_wake_refresh_sysctl, "I",
             "StrixAMDFB: write 1 after S4 wake to force reload OGAM LUT, HDR10 SDP and HW cursor");
+
+// Pipe colour (PhxAccel strixSetPipeColor, only sent while debug.phxagdc_lut is on).
+static int gStrixPipeColor = 1;
+static int gStrixGamcor = 1;
+static int gStrixEnc22Mode = 1;
+static SInt64 gSpcCalls, gSpcIgnored, gSpcBad, gSpcIdent, gSpcEnc22, gSpcOther, gSpcApprox, gSpcOffset, gSpcModeSkip,
+              gSpcGamcorLoads, gSpcGamcorKept, gSpcGamcorFail, gSpcApplied, gSpcEnc22Toe;
+static int strix_pipecolor_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+    int val = gStrixPipeColor;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    gStrixPipeColor = val;
+    if (gActiveStrixFB) gActiveStrixFB->pipeColorReapply();
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, strix_pipecolor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, strix_pipecolor_sysctl, "I",
+            "StrixAMDFB: 1 = program the pipe colour PhxAccel sends with the hardware LUT (default), 0 = ignore it");
+static int strix_gamcor_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+    int val = gStrixGamcor;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    gStrixGamcor = val;
+    if (gActiveStrixFB) gActiveStrixFB->pipeColorReapply();
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, strix_gamcor, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, strix_gamcor_sysctl, "I",
+            "StrixAMDFB: 1 = non-trivial post gamma curves go to DPP0 CM_GAMCOR (default), 0 = GAMCOR bypassed");
+static int strix_enc22_mode_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+    int val = gStrixEnc22Mode;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 1) return EINVAL;
+    gStrixEnc22Mode = val;
+    if (gActiveStrixFB) gActiveStrixFB->pipeColorReapply();
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, strix_enc22_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, strix_enc22_mode_sysctl, "I",
+            "StrixAMDFB: 1 = gamma-1/2.2 post gamma with sampled toe (Night Shift) takes exact path (default), 0 = strict test");
+static int gSpcStatusPad;
+static int strix_pipecolor_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+    char buf[768];
+    if (gActiveStrixFB) gActiveStrixFB->pipeColorStatus(buf, sizeof buf);
+    else snprintf(buf, sizeof buf, "no StrixAMDFB");
+    return sysctl_handle_string(oidp, buf, sizeof buf, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, strix_pipecolor_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gSpcStatusPad, 0, strix_pipecolor_stats_sysctl, "A", "StrixAMDFB: pipe colour counters and current state");
 
 static int strix_xdr_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -665,6 +745,7 @@ bool StrixAMDFB::start(IOService *provider)
     fCurModeHeight       = 0;
     fExtFb               = nullptr;
     fNoExt               = false;
+    fPipeColor           = nullptr;
     bzero(fEdid, sizeof(fEdid));
     fEdidLen             = 0;
     fEdidMfgId           = 0;
@@ -852,6 +933,10 @@ bool StrixAMDFB::start(IOService *provider)
         sysctl_register_oid(&sysctl__debug_strix_hwcursor_moves);
         sysctl_register_oid(&sysctl__debug_strix_hwcursor_policy_off);
         sysctl_register_oid(&sysctl__debug_strix_hwcursor_status);
+        sysctl_register_oid(&sysctl__debug_strix_pipecolor);
+        sysctl_register_oid(&sysctl__debug_strix_gamcor);
+        sysctl_register_oid(&sysctl__debug_strix_pipecolor_stats);
+        sysctl_register_oid(&sysctl__debug_strix_enc22_mode);
         gStrixSysctlRegistered = true;
     }
 
@@ -928,7 +1013,15 @@ void StrixAMDFB::cleanupStrixResources(void)
         sysctl_unregister_oid(&sysctl__debug_strix_hwcursor_moves);
         sysctl_unregister_oid(&sysctl__debug_strix_hwcursor_policy_off);
         sysctl_unregister_oid(&sysctl__debug_strix_hwcursor_status);
+        sysctl_unregister_oid(&sysctl__debug_strix_pipecolor);
+        sysctl_unregister_oid(&sysctl__debug_strix_gamcor);
+        sysctl_unregister_oid(&sysctl__debug_strix_pipecolor_stats);
+        sysctl_unregister_oid(&sysctl__debug_strix_enc22_mode);
         gStrixSysctlRegistered = false;
+    }
+    if (fPipeColor) {
+        IOFree(fPipeColor, sizeof(StrixPipeColorState));
+        fPipeColor = nullptr;
     }
     if (fMmio && fCurLock) cursorHide();
     OSSafeReleaseNULL(fCurMap);
@@ -1708,14 +1801,42 @@ static constexpr uint32_t kCm0GamcorCtrl     = 0x041fd;
 static constexpr uint32_t kCm0HdrMultCoef    = 0x04247;    // FP0.6.12 (0x1f000 == 1.0 == 80 nits)
 static constexpr uint32_t kCm0Dealpha        = 0x0424b;
 static constexpr uint32_t kCm0CoefFormat     = 0x0424c;
+// DPP0 CM_GAMCOR (dcn_3_5_0_offset.h, BASE_IDX2 0x034c0) and its LUT RAM power
+static constexpr uint32_t kCm0GamcorLutIndex = 0x041fe;    // [8:0]
+static constexpr uint32_t kCm0GamcorLutData  = 0x041ff;    // [17:0]
+static constexpr uint32_t kCm0GamcorLutCtrl  = 0x04200;    // WRITE_COLOR_MASK [2:0] (4 R, 2 G, 1 B), HOST_SEL bit 6 (1 = RAM B)
+static constexpr uint32_t kCm0GamcorRamA0    = 0x04201;    // RAMA_START_CNTL_B .. RAMA_REGION_32_33 (35 registers)
+static constexpr uint32_t kCm0GamcorRamB0    = 0x04224;    // RAMB_START_CNTL_B .. RAMB_REGION_32_33
+static constexpr uint32_t kCm0MemPwrCtrl     = 0x04248;    // GAMCOR_MEM_PWR_FORCE [1:0], GAMCOR_MEM_PWR_DIS bit 2
+static constexpr uint32_t kCm0MemPwrStatus   = 0x04249;    // GAMCOR_MEM_PWR_STATE [1:0] (0 = on)
+
+bool StrixAMDFB::pipeColorOwnsGamut(void) const
+{
+    return gStrixPipeColor && fPipeColor && fPipeColor->active;
+}
 
 bool StrixAMDFB::applyPqGamutLocked(bool forceSetA)
+{
+    return applyColorLocked(forceSetA, false);
+}
+
+bool StrixAMDFB::applyColorLocked(bool forceSetA, bool touchGamcor)
 {
     uint32_t otg = rreg32(fOtgControlReg);
     if (otg == 0xffffffffU || (otg & 1U) == 0) return false;
 
     uint32_t words[6];
-    StrixPq109::buildPanelToBt2020Words(fNsGainLin[0], fNsGainLin[1], fNsGainLin[2], words);
+    const bool owned = pipeColorOwnsGamut();
+    if (owned) StrixPipeColor::composeGamutWords(kPanelToBt2020Q20, fPipeColor->cur.matrixQ16, words);
+    else StrixPq109::buildPanelToBt2020Words(fNsGainLin[0], fNsGainLin[1], fNsGainLin[2], words);
+
+    uint32_t gamcorCtrl = 0U;
+    if (touchGamcor && owned && fPipeColor->dec.useGamcor && gStrixGamcor) {
+        if (!loadGamcorLocked(forceSetA, &gamcorCtrl)) {
+            gamcorCtrl = 0U;
+            OSAddAtomic64(1, &gSpcGamcorFail);
+        }
+    }
 
     // CM_GAMUT_REMAP_MODE_CURRENT is bits [3:2] (1 = Set A active, 2 = Set B active).
     uint32_t curMode = (rreg32(kGamutRemapControl) >> 2) & 0x3U;
@@ -1724,10 +1845,131 @@ bool StrixAMDFB::applyPqGamutLocked(bool forceSetA)
     for (uint32_t i = 0; i < 6U; i++) {
         wreg32(baseReg + i, words[i]);
     }
+    if (touchGamcor) {
+        wreg32(kCm0GamcorCtrl, gamcorCtrl);
+        if (fPipeColor) {
+            fPipeColor->gamcorCtrl = gamcorCtrl;
+            if (gamcorCtrl == 0U) fPipeColor->loaded = false;
+        }
+    }
     wreg32(kGamutRemapControl, useSetB ? 2U : 1U);
     // Never apply post-OGAM CSC in non-linear PQ space.
     wreg32(DCN35::MPC_OUT0_CSC_MODE, 0x00000000U);
+    if (fPipeColor) for (uint32_t i = 0; i < 6U; i++) fPipeColor->gamutWords[i] = words[i];
     return true;
+}
+
+bool StrixAMDFB::loadGamcorLocked(bool forceRamA, uint32_t *ctrlOut)
+{
+    StrixPipeColorState *st = fPipeColor;
+    if (!st) return false;
+    const uint32_t hash = spcLutHash(st->cur.lutQ16);
+    uint32_t ctrlNow = rreg32(kCm0GamcorCtrl);
+    if (ctrlNow == 0xffffffffU) return false;
+    if (!forceRamA && st->loaded && st->loadedHash == hash && st->gamcorCtrl != 0U) {
+        *ctrlOut = st->gamcorCtrl;
+        OSAddAtomic64(1, &gSpcGamcorKept);
+        return true;
+    }
+    for (int t = 0; !forceRamA && t < 10; t++) {
+        const bool wantRam = (ctrlNow & 0x3U) == 2U;
+        const bool settled = !wantRam || ((((ctrlNow >> 4) & 0x3U) == 2U) && (((ctrlNow >> 2) & 1U) == ((ctrlNow >> 6) & 1U)));
+        if (settled) break;
+        IOSleep(1);
+        ctrlNow = rreg32(kCm0GamcorCtrl);
+    }
+    const uint32_t pwr = rreg32(kCm0MemPwrCtrl);
+    wreg32(kCm0MemPwrCtrl, (pwr & ~0x7U) | 0x4U);
+    bool awake = false;
+    for (int t = 0; t < 200; t++) {
+        if ((rreg32(kCm0MemPwrStatus) & 0x3U) == 0U) { awake = true; break; }
+        IODelay(1);
+    }
+    if (!awake) return false;
+    StrixPipeColor::buildGamcorPlan(st->cur.lutQ16, &st->plan);
+    const bool curIsRamA = (((ctrlNow >> 4) & 0x3U) == 2U) && (((ctrlNow >> 6) & 0x1U) == 0U);
+    const bool useB = !forceRamA && curIsRamA;
+    const uint32_t base = useB ? kCm0GamcorRamB0 : kCm0GamcorRamA0;
+    for (uint32_t i = 0; i < 35U; i++) wreg32(base + i, st->plan.setup[i]);
+    static const uint32_t kChanMask[3] = { 4U, 2U, 1U };
+    for (uint32_t c = 0; c < 3U; c++) {
+        wreg32(kCm0GamcorLutCtrl, (useB ? 0x40U : 0U) | kChanMask[c]);
+        for (uint32_t j = 0; j < SPC_PWL_POINTS; j++) {
+            wreg32(kCm0GamcorLutIndex, j);
+            wreg32(kCm0GamcorLutData, st->plan.data[c][j]);
+        }
+    }
+    st->loadedHash = hash;
+    st->loaded = true;
+    *ctrlOut = 2U | (useB ? 4U : 0U);
+    OSAddAtomic64(1, &gSpcGamcorLoads);
+    return true;
+}
+
+IOReturn StrixAMDFB::setPipeColor(const StrixPipeColorV1 *pc)
+{
+    OSAddAtomic64(1, &gSpcCalls);
+    if (!pc || pc->magic != STRIX_PIPE_COLOR_MAGIC || pc->size != sizeof(StrixPipeColorV1) || pc->head != 0U) {
+        OSAddAtomic64(1, &gSpcBad);
+        return kIOReturnBadArgument;
+    }
+    if (!gStrixPipeColor) { OSAddAtomic64(1, &gSpcIgnored); return kIOReturnSuccess; }
+    if (!fMmio || !fHwLock) return kIOReturnNotReady;
+    if (!fPipeColor) {
+        StrixPipeColorState *st = static_cast<StrixPipeColorState *>(IOMallocZero(sizeof(StrixPipeColorState)));
+        if (!st) return kIOReturnNoMemory;
+        IOLockLock(fHwLock);
+        if (!fPipeColor) { fPipeColor = st; st = nullptr; }
+        IOLockUnlock(fHwLock);
+        if (st) IOFree(st, sizeof(StrixPipeColorState));
+    }
+    IOLockLock(fHwLock);
+    StrixPipeColorState *st = fPipeColor;
+    st->cur = *pc;
+    st->dec = StrixPipeColor::decideMode(st->cur, gStrixGamcor != 0, gStrixEnc22Mode);
+    st->active = true;
+    OSAddAtomic64(1, st->dec.lutClass == StrixPipeColor::kLutIdentity ? &gSpcIdent :
+                     st->dec.lutClass == StrixPipeColor::kLutEnc22 ? &gSpcEnc22 :
+                     st->dec.lutClass == StrixPipeColor::kLutEnc22Toe ? &gSpcEnc22Toe : &gSpcOther);
+    if (st->dec.approx) OSAddAtomic64(1, &gSpcApprox);
+    if (st->dec.matrixOffset) OSAddAtomic64(1, &gSpcOffset);
+    if (fHdrToneMapKind != 4) {
+        OSAddAtomic64(1, &gSpcModeSkip);
+        IOLockUnlock(fHwLock);
+        return kIOReturnSuccess;
+    }
+    if (applyColorLocked(false, true)) OSAddAtomic64(1, &gSpcApplied);
+    IOLockUnlock(fHwLock);
+    return kIOReturnSuccess;
+}
+
+void StrixAMDFB::pipeColorReapply(void)
+{
+    if (!fMmio || !fHwLock || !fPipeColor) return;
+    IOLockLock(fHwLock);
+    fPipeColor->dec = StrixPipeColor::decideMode(fPipeColor->cur, gStrixGamcor != 0, gStrixEnc22Mode);
+    fPipeColor->loaded = false;
+    if (fHdrToneMapKind == 4) applyColorLocked(false, true);
+    IOLockUnlock(fHwLock);
+}
+
+void StrixAMDFB::pipeColorStatus(char *buf, size_t len)
+{
+    const StrixPipeColorState *st = fPipeColor;
+    const uint32_t ctrl = fMmio ? rreg32(kCm0GamcorCtrl) : 0U;
+    const uint32_t gctl = fMmio ? rreg32(kGamutRemapControl) : 0U;
+    snprintf(buf, len,
+             "enabled=%d gamcor_enabled=%d calls=%lld bad=%lld ignored=%lld applied=%lld ident=%lld enc22=%lld other=%lld "
+             "approx=%lld offset=%lld mode_skip=%lld gamcor_loads=%lld gamcor_kept=%lld gamcor_fail=%lld | active=%d "
+             "class=%d mat_ident=%d use_gamcor=%d diff_ident=%d diff_enc22=%d txn=%u words=[%08x %08x %08x %08x %08x %08x] "
+             "CM_GAMCOR_CONTROL=0x%x GAMUT_REMAP_CONTROL=0x%x | enc22_mode=%d enc22_toe=%lld diff_enc22_body=%d",
+             gStrixPipeColor, gStrixGamcor, gSpcCalls, gSpcBad, gSpcIgnored, gSpcApplied, gSpcIdent, gSpcEnc22, gSpcOther,
+             gSpcApprox, gSpcOffset, gSpcModeSkip, gSpcGamcorLoads, gSpcGamcorKept, gSpcGamcorFail,
+             st ? (int)st->active : 0, st ? (int)st->dec.lutClass : -1, st ? (int)st->dec.matrixIdentity : -1,
+             st ? (int)st->dec.useGamcor : -1, st ? st->dec.diffIdent : -1, st ? st->dec.diffEnc : -1, st ? st->cur.txnId : 0U,
+             st ? st->gamutWords[0] : 0U, st ? st->gamutWords[1] : 0U, st ? st->gamutWords[2] : 0U,
+             st ? st->gamutWords[3] : 0U, st ? st->gamutWords[4] : 0U, st ? st->gamutWords[5] : 0U, ctrl, gctl,
+             gStrixEnc22Mode, gSpcEnc22Toe, st ? st->dec.diffEncBody : -1);
 }
 
 bool StrixAMDFB::programHdrToneMap(int kind)
@@ -1773,7 +2015,7 @@ bool StrixAMDFB::programHdrToneMap(int kind)
         wreg32(kCm0GamcorCtrl, 0U);
         wreg32(kCm0Dealpha, 0U);
         wreg32(kCm0CoefFormat, 0U);
-        applyPqGamutLocked(true);
+        applyColorLocked(true, pipeColorOwnsGamut());
         wreg32(kCm0HdrMultCoef, fCurrentHdrMult);
         // Enable ROM gamma 2.2 PRE_DEGAM, un-bypass CM0, and switch MPCC0 OGAM to RAM A
         wreg32(kPreDegam, 0x00000011U);
@@ -3278,6 +3520,10 @@ IOReturn StrixAMDFB::callPlatformFunction(const OSSymbol *functionName,
         // PhxAccel (StrixArc 1.2 patch): p1 = 10 before an l10r frame goes to the panel unnarrowed,
         // 8 before a BGRA/narrowed frame. Success means HUBP now decodes that layout.
         return setScanoutFormat((uint32_t)(uintptr_t)p1);
+    }
+
+    if (functionName->isEqualTo("strixSetPipeColor")) {
+        return setPipeColor(static_cast<const StrixPipeColorV1 *>(p1));
     }
 
     if (functionName->isEqualTo("phxGpuRelease")) {

@@ -28,7 +28,7 @@ Reference laptop: MECHREVO XingYao 14 (Ryzen AI 9 H 365, Radeon 880M, 2880×1800
 
 | Feature | Status | Notes |
 |---|---|---|
-| Metal acceleration and GPU-composited desktop | ✅ | 120 Hz desktop; Dock animation runs at about 114–117 fps on the reference panel |
+| Metal acceleration and GPU-composited desktop | ✅ | 120 Hz desktop with zero-SDMA direct scanout; 118–119 fps on both AC and battery (`~52–55 °C`) on the reference 2880×1800 OLED panel |
 | Hardware video decode (H.264, HEVC, VP9, AV1) | ✅ | 8-bit and 10-bit, HDR10, full-range/video-range & B-frame decode-order output; works in Safari, Chrome (including x.com), QuickTime and sandboxed apps through VideoToolbox |
 | Hardware video encode (H.264, HEVC, AV1) | ✅ | H.264 up to 4K; HEVC and AV1 8/10-bit up to 8K; usable from VideoToolbox and FFmpeg |
 | Hibernation (S4) wake | ✅ | GPU and video engine are rebuilt in about 1 second after wake |
@@ -42,14 +42,34 @@ Reference laptop: MECHREVO XingYao 14 (Ryzen AI 9 H 365, Radeon 880M, 2880×1800
 
 Reports from other Strix Point laptops and Mini PCs are very welcome.
 
-## What's New in `v1.1-preview`
+## What's New in `v1.2-preview`
 
-- **Chrome / x.com hardware decode fix**: `StrixVCNDecoder` now uses decode-order frame capture for H.264/HEVC B-frame streams and LUT-based full-range / video-range conversion, resolving video loading stalls and Chrome GPU surface crashes.
-- **Dual-worker shader precompilation & immediate reclaim**: `NVMTLDriver` replaces unbounded dispatch jobs with a 2-worker precompilation queue, immediate main-thread reclaim for pending variants, and an LLVM AIR serialization lock.
-- **`gpuCoreCount` & descriptor array fixes**: Accurately reports compute unit counts (12 CU on Radeon 880M, 16 CU on Radeon 890M), expands the dirty-slot bitmap to cover all 321 bindings, and decodes SPIR-V `OpTypeArray` descriptor arrays.
-- **Shader translator upgraded to v3.2**: Ships NullMoth `libnvmtl_translate.dylib` v3.2 (LGPL-3.0-or-later) alongside compute read-only buffer tracking, render-pass `LOAD` protection, and opt-in Wave32 (`cswave32`) interlock.
-- **Automatic recovery after macOS OTA updates**: `phxboot.sh` maintains a verified `PhxGPU.tgz` archive and automatically restores `PhxGPU` and `/Library/GPUBundles` symlinks on boot if macOS clears them.
-- **Out-of-the-box installer**: Run `sudo ./install.sh` directly with zero arguments (or double-click `Install-GPU-Driver.command`), check health in one line with `./install.sh status`, and roll back anytime with `sudo ./install.sh rollback`.
+- **Zero-SDMA 3-slot direct scanout & single-pass fused GPU DCC-Diff**: `PhxBringup` (`1.0.90`), `PhxAccel`, and `NVMTLDriver` flip composited Pipe 0 frames directly from 3 carve-out scanout slots (`debug.phxscanout_direct=1`) using a single-pass fused GPU diff/detile shader (`100%` fused hit rate, `0` SDMA fallbacks).
+- **Native RADV → kext submit piggyback & MMIO reduction**: `libvulkan_radeon.dylib` exports `radv_darwin_set_direct_commit_tls()`, attaching the 24-byte direct-scanout commit trailer to the final GFX submission (`~100%` flip coverage) while eliminating redundant per-flip MMIO polling (`~13` MMIO skips per flip).
+- **Hardware LUT & Night Shift pipe colour sync**: Enables CoreDisplay hardware LUT mode (`debug.phxagdc_lut=1`) with `PhxAccel` → `StrixAMDFB` pipe colour forwarding (`strixSetPipeColor`), DCN 3.5 `CM_GAMUT_REMAP` / `CM_GAMCOR` programming with sampled Night Shift toe handling, and release-mode surface pacing.
+- **VBL-coordinated background burst pacing (`bg_pace_v2`)**: `PhxBringup 1.0.90` paces heavy background GFX bursts around WindowServer's VBL frame budget (`debug.phx_bg_pace_v2=1`), cutting multi-window queue wait on battery (`-48%` WindowServer `qwait`, `p95` frame time `-4.17 ms`) without starving background workloads.
+- **WindowServer Zen 5 P-core affinity & zero steady-state sandbox denials**: Automatically pins WindowServer threads to Zen 5 P-cores (`ws_pcore`), cleans up pass/barrier/wakeup hot paths in `NVMTLDriver`, and latches `WebKit.GPU` sandbox denials to `0` in steady state.
+- **Mesa / RADV PM4 stream reduction (`-35%` to `-52%`) with 100% VCN zero regression**: Patches `0014..0017` deduplicate shader L2 prefetches, unchanged dynamic rendering/scissor/blend state, and small-surface (`64×64`) DCC clears — shrinking desktop PM4 dwords by `22%–28%` (up to `-52%` in multi-pass clears) while preserving all 16 VCN 4.0.5 hardware decode/encode extensions (`5/5` H.264, HEVC, and VP9 8/10-bit vectors pass with `0` pixel diffs).
+
+### Reference 2880×1800 @ 120 Hz Measured Results (`v1.2-preview`)
+
+| Power / Scenario | Frame Rate (`120 Hz`) | `p95` Frame Time | Direct Scanout / SDMA | Chip / GFX Power | `Tctl` Temp |
+|---|---|---|---|---|---|
+| AC — Dock animation | `118.6 fps` (`99.6%` 1-VBL) | `9.05 ms` | `100%` direct / `0` SDMA | `13.1 W` / `7.7 W` | `51.6 °C` |
+| AC — Finder scrolling | `118.4 fps` (`99.2%` 1-VBL) | `9.36 ms` | `100%` direct / `0` SDMA | `17.0 W` / `12.6 W` | `53.3 °C` |
+| AC — Heavy multi-window | `113.3 fps` (`97.7%` 1-VBL) | `9.67 ms` | `100%` direct / `0` SDMA | `18.2 W` / `15.2 W` | `55.0 °C` |
+| Battery (DC) — Dock animation | `119.1 fps` (`99.8%` 1-VBL) | `10.01 ms` | `100%` direct / `0` SDMA | `11.9 W` / `6.5 W` | `52.2 °C` |
+| Battery (DC) — Finder scrolling | `119.2 fps` (`99.6%` 1-VBL) | `10.67 ms` | `100%` direct / `0` SDMA | `13.1 W` / `8.4 W` | `51.8 °C` |
+| Battery (DC) — Heavy multi-window | `111.1 fps` (`96.3%` 1-VBL) | `11.25 ms` | `100%` direct / `0` SDMA | `13.8 W` / `8.4 W` | `52.2 °C` |
+
+<details>
+<summary>Previous highlights from <code>v1.1-preview</code></summary>
+
+- Chrome / x.com B-frame decode-order capture & full/video-range LUT conversion in `StrixVCNDecoder`.
+- Dual-worker shader precompilation, accurate `gpuCoreCount` (12 CU on 880M / 16 CU on 890M), 321-slot descriptor arrays, and NullMoth `libnvmtl_translate.dylib` v3.2.
+- Automatic macOS OTA recovery of `PhxGPU` and out-of-the-box `sudo ./install.sh` / `Install-GPU-Driver.command` / `status` / `rollback`.
+
+</details>
 
 ## Requirements
 
@@ -62,13 +82,13 @@ Reports from other Strix Point laptops and Mini PCs are very welcome.
 
 ## Quick Start (prebuilt release)
 
-1. Download `strix-point-radeon-macos-v1.1-preview.tar.gz` and its `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases).
-2. Add `kexts/PhxBringup.kext` from the package to your OpenCore EFI, apply the settings above, and reboot.
+1. Download `strix-point-radeon-macos-v1.2-preview.tar.gz` and its `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases).
+2. Update `kexts/PhxBringup.kext` (`1.0.90`) from the package in your OpenCore EFI, apply the settings above, and reboot.
 3. Extract and install in two commands (or double-click `Install-GPU-Driver.command` inside the extracted folder):
 
    ```bash
-   tar -xzf strix-point-radeon-macos-v1.1-preview.tar.gz
-   cd strix-point-radeon-macos-v1.1-preview && sudo ./install.sh
+   tar -xzf strix-point-radeon-macos-v1.2-preview.tar.gz
+   cd strix-point-radeon-macos-v1.2-preview && sudo ./install.sh
    ```
 
 4. Reboot. After reboot, run `./install.sh status` to verify Driver / Metal / VCN status in one line, or `sudo ./install.sh rollback` to revert.

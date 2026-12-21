@@ -8,7 +8,7 @@ This guide installs the prebuilt release. To build everything yourself, see [BUI
 
 If you use the [MECHREVO XingYao 14 EFI](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI), these settings are already in place; skip to step 2.
 
-1. Copy `kexts/PhxBringup.kext` from the release package to `EFI/OC/Kexts/` and add it under `Kernel → Add`.
+1. Copy `kexts/PhxBringup.kext` (`1.0.90`) from the release package to `EFI/OC/Kexts/` and add (or update) it under `Kernel → Add`.
 2. Make sure `Lilu.kext` and `AMFIPass.kext` are present and enabled.
 3. Under `NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82`:
    - `boot-args` contains `phxdebug=1 -amfipassbeta ipc_control_port_options=0`
@@ -21,11 +21,11 @@ If you use the [MECHREVO XingYao 14 EFI](https://github.com/Shrewdzl/MECHREVO-Xi
 
 ## 2. Install the Release Package
 
-Download `strix-point-radeon-macos-v1.1-preview.tar.gz` and its `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases), then extract and run the installer in two steps:
+Download `strix-point-radeon-macos-v1.2-preview.tar.gz` and its `.sha256` file from [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases), then extract and run the installer in two steps:
 
 ```bash
-tar -xzf strix-point-radeon-macos-v1.1-preview.tar.gz
-cd strix-point-radeon-macos-v1.1-preview && sudo ./install.sh
+tar -xzf strix-point-radeon-macos-v1.2-preview.tar.gz
+cd strix-point-radeon-macos-v1.2-preview && sudo ./install.sh
 ```
 
 Alternatively, double-click `Install-GPU-Driver.command` inside the extracted folder to run the guided terminal installer.
@@ -33,8 +33,8 @@ Alternatively, double-click `Install-GPU-Driver.command` inside the extracted fo
 Optional verification and dry-run commands:
 
 ```bash
-shasum -a 256 -c strix-point-radeon-macos-v1.1-preview.tar.gz.sha256
-cd strix-point-radeon-macos-v1.1-preview
+shasum -a 256 -c strix-point-radeon-macos-v1.2-preview.tar.gz.sha256
+cd strix-point-radeon-macos-v1.2-preview
 shasum -a 256 -c SHA256SUMS.txt
 
 ./install.sh status          # one-line health summary + detailed diagnostics

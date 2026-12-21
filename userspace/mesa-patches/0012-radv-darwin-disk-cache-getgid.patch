@@ -1,35 +1,32 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: StrixArc Contributors <contributors@strixarc.local>
-Date: Sat, 28 Nov 2026 00:00:00 +0000
-Subject: [PATCH 12/12] util/disk_cache: avoid getegid() syscall under macOS WebKit GPU sandbox
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] radv/darwin: avoid getegid() syscall in __normal_user() on
+ Apple platforms
 
 On macOS, WebKit GPU sandbox profiles deny SYS_getegid, causing getegid()
 to return -1 while getgid() returns the real group ID. Mesa's
-disk_cache_enabled() then interprets getegid() != getgid() as a setgid
-process and permanently disables the on-disk shader cache for Safari and
+__normal_user() helper in src/util/u_debug.h then treats the process as
+setgid and permanently disables the on-disk shader cache for Safari and
 WebKit-backed applications.
 
-Keep the geteuid() != getuid() privilege check intact and skip the
-getegid() call on Apple platforms so the disk cache remains enabled inside
-sandboxed WebKit GPU processes.
+Keep the geteuid() == getuid() privilege check intact and skip getegid()
+on Apple platforms so the disk cache stays active inside sandboxed GPU
+processes.
 ---
- src/util/disk_cache.c | 2 ++
+ src/util/u_debug.h | 2 ++
  1 file changed, 2 insertions(+)
 
-diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
-index 0000000..1111111 100644
---- a/src/util/disk_cache.c
-+++ b/src/util/disk_cache.c
-@@ -155,8 +155,10 @@ disk_cache_enabled(void)
-    if (geteuid() != getuid())
-       return false;
- 
-+#if !defined(__APPLE__)
-    if (getegid() != getgid())
-       return false;
-+#endif
- 
-    if (debug_get_bool_option("MESA_SHADER_CACHE_DISABLE", false))
-       return false;
--- 
-2.56.0
+diff --git a/src/util/u_debug.h b/src/util/u_debug.h
+index b0e6a66..0179ea2 100644
+--- a/src/util/u_debug.h
++++ b/src/util/u_debug.h
+@@ -420,6 +420,8 @@ __normal_user(void)
+ {
+ #if defined(_WIN32)
+    return true;
++#elif defined(__APPLE__)
++   return geteuid() == getuid();
+ #else
+    return geteuid() == getuid() && getegid() == getgid();
+ #endif

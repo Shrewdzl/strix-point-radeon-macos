@@ -58,7 +58,7 @@ enum {
     PHXN_SEL_DBG_WRITE_REG = 108,  /* in: [0] absolute dword register [1] value; writes MMIO. out[0] = readback.
                                       Ring/engine bring-up experimentation (root + phxdebug). */
     PHXN_SEL_DBG_VRAM_WRITE = 109, /* in: [0] VRAM byte offset (dword-aligned) [1] dword value; writes via BAR0. */
-    PHXN_SEL_DBG_ADOPTQ = 112,     /* in: [0] ring VRAM off [1] ring dwords [2] wb VRAM off (wptr shadow at +16) [3] doorbell byte off [4] wptr [5] fence VRAM off | queue (0 compute, 1 gfx) */
+    PHXN_SEL_DBG_ADOPTQ = 112,     /* in: [0] ring VRAM off [1] ring dwords [2] wb VRAM off (wptr shadow at +16) [3] doorbell byte off [4] wptr [5] fence VRAM off | queue (0 compute, 1 gfx, 3 gfx_hi) */
     PHXN_SEL_DBG_CLAIM = 113,      /* in: [0] 1 = mark the GPU driven (nmxgpu-claimed) and re-run matching so PhxAccel starts. */
     PHXN_SEL_DBG_ADOPTVCN = 114,   /* build 42+, Strix Point: in: [0] VCN unified ring VRAM off (0 = give it back, once idle)
                                       [1] ring dwords [2] fence VRAM off [3] write pointer (dwords) [4] VCN firmware version.
@@ -219,6 +219,11 @@ struct phx_hdmi_mode_req {
 #define PHXN_PLACED_HI_POOL      (1u << 2)
 
 #define PHXN_CS_HAS_FENCE (1u << 0)
+#define PHXN_CS_HAS_DIRECT_COMMIT (1u << 1) /* build 89 (P3-K2): trailing phxn_direct_commit_piggyback after IBs */
+
+#define PHXN_DIRECT_COMMIT_PIGGYBACK_VER 1u
+#define PHXN_CS_DC_OUT_COMMITTED         (1ull << 0) /* scalarOutput[1] bit 0 when scalarOutputCount == 2 */
+#define PHXN_CS_DC_OUT_ERR_SHIFT         32u         /* upper 32 bits carry IOReturn on commit failure */
 
 /* amdgpu_drm.h values */
 #define PHX_AMDGPU_GEM_DOMAIN_GTT  0x2u
@@ -268,6 +273,14 @@ struct phxn_cs_in {
     uint64_t reserved;
 };
 
+struct phxn_direct_commit_piggyback {
+    uint32_t abi_version;   /* PHXN_DIRECT_COMMIT_PIGGYBACK_VER (1) */
+    uint32_t flags;         /* Reserved; must be 0 */
+    uint32_t surface_id;    /* Must match active WRITING lease surface_id */
+    uint32_t slot_idx;      /* Must match active WRITING lease slot_idx (0..2) */
+    uint64_t lease_id;      /* Must match active WRITING lease_id */
+};
+
 struct phxn_info {
     uint32_t abi_version, kext_build, flags, vmid;
     uint32_t gb_addr_config, gc_version, ring_size_dw, max_ibs;
@@ -282,11 +295,48 @@ struct phxn_info {
     uint32_t reserved[8];
 };
 
+/* build 87 (Phase 2.1): cross-queue IOSurface dependency handoff for dual GFX queues (q1 normal / q3 high-prio) */
+/* build 88: PHXN_SEL_SUBMIT_SURF_DEPS also accepts scalar query shape(in=0, out=2, struct_in=0, struct_out=0)
+ *           returning out[0] = debug.phx_gfx_hiq (0/1/2), out[1] = q3_ready (0/1), allowing sandboxed GPU
+ *           processes (e.g. WebKit.GPU) to query hiq state with zero sysctl-read sandbox denials. */
+#define PHXN_SEL_SUBMIT_SURF_DEPS   26u
+#define PHXN_SURF_DEPS_ABI_VER      1u
+#define PHXN_SURF_DEPS_MAX_READ     32u
+#define PHXN_SURF_DEPS_MAX_WRITE    8u
+
+#define PHXN_SURF_DEP_F_READ_OVERFLOW   (1u << 0) /* read set > 32: conservatively wait on latest q1/q0 seq */
+#define PHXN_SURF_DEP_F_WRITE_OVERFLOW  (1u << 1) /* write set > 8: bump global conservative write barrier */
+#define PHXN_SURF_DEP_F_CLEAR_ONLY      (1u << 2) /* clear calling thread's pending deps (submit failure fallback) */
+
+struct phxn_submit_surf_deps_in {
+    uint32_t abi_version;   /* = PHXN_SURF_DEPS_ABI_VER (1) */
+    uint32_t flags;         /* PHXN_SURF_DEP_F_* */
+    uint64_t thread_tag;    /* pthread_threadid_np() */
+    uint32_t read_count;    /* 0..32 */
+    uint32_t write_count;   /* 0..8 */
+    uint32_t read_sids[PHXN_SURF_DEPS_MAX_READ];
+    uint32_t write_sids[PHXN_SURF_DEPS_MAX_WRITE];
+}; /* exact 184 bytes (4+4+8+4+4+128+32), 0 padding */
+
+#ifdef __cplusplus
+#include <stddef.h>
+static_assert(sizeof(struct phxn_submit_surf_deps_in) == 184, "phxn_submit_surf_deps_in is 184 B");
+static_assert(offsetof(struct phxn_submit_surf_deps_in, thread_tag) == 8, "thread_tag offset 8");
+static_assert(offsetof(struct phxn_submit_surf_deps_in, read_sids) == 24, "read_sids offset 24");
+static_assert(offsetof(struct phxn_submit_surf_deps_in, write_sids) == 152, "write_sids offset 152");
+#endif
+
 static_assert(sizeof(struct phxn_gem_create_in) == 32, "gem_create_in is 32 B");
 static_assert(sizeof(struct phxn_gem_va) == 64, "gem_va is 64 B");
 static_assert(sizeof(struct phxn_ctx) == 16, "ctx is 16 B");
 static_assert(sizeof(struct phxn_cs_ib) == 32, "cs_ib is 32 B");
 static_assert(sizeof(struct phxn_cs_in) == 32, "cs_in is 32 B");
+static_assert(sizeof(struct phxn_direct_commit_piggyback) == 24, "direct_commit_piggyback is 24 B");
+#ifdef __cplusplus
+static_assert(offsetof(struct phxn_direct_commit_piggyback, surface_id) == 8, "piggyback surface_id offset 8");
+static_assert(offsetof(struct phxn_direct_commit_piggyback, slot_idx) == 12, "piggyback slot_idx offset 12");
+static_assert(offsetof(struct phxn_direct_commit_piggyback, lease_id) == 16, "piggyback lease_id offset 16");
+#endif
 static_assert(sizeof(struct phxn_info) == 192, "info is 192 B");
 static_assert(sizeof(struct phx_hdmi_state_v1) == 320, "phx_hdmi_state_v1 is 320 B");
 static_assert(sizeof(struct phx_hdmi_state) == 576, "phx_hdmi_state is 576 B");

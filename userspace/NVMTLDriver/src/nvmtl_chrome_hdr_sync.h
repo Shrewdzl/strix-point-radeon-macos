@@ -1,7 +1,7 @@
 /*
  * nvmtl_chrome_hdr_sync.h - Transaction-synchronous HDR video presentation for Chromium on macOS.
  *
- * Root cause (verified in optimization87/ca_113314 and static disassembly of Google Chrome Framework):
+ * Root cause (verified via frame capture and static analysis of Google Chrome Framework):
  *   On macOS 26 Tahoe, UseCALayerContentsHeadroom bypasses Chrome's HDRCopierLayer, while 10-bit PQ/HLG
  *   biplanar video ('x420'/'xf20') sets video_type_can_downgrade_ = false and stays on AVSampleBufferDisplayLayer.
  *   When hovering the YouTube scrub bar, Chrome alternates between:

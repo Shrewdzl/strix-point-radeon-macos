@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+COMMON_INC="$(cd "${SCRIPT_DIR}/../../common/include" && pwd)"
 OUT_NAME="${1:-NVMTLDriver}"
 BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/build}"
 DEV_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
@@ -27,6 +28,7 @@ DEVELOPER_DIR="${DEV_DIR}" xcrun clang \
     -target x86_64-apple-macos15.0 \
     -isysroot "${SDK_PATH}" \
     -O2 -g0 \
+    -I"${COMMON_INC}" \
     -I"${VULKAN_HEADERS_DIR}" \
     -fobjc-arc -w -bundle \
     NVMTLDevice.m nvmtl_dlss.c dlss/elfhost.c dlss/lnxlibc.c \

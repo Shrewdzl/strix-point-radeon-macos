@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StrixArc Contributors <contributors@strixarc.local>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] radv/darwin: export radv_darwin_set_direct_commit_tls for
+ submit piggyback
+
+Export radv_darwin_set_direct_commit_tls() from libvulkan_radeon.dylib and
+attach an optional 24-byte direct-scanout commit trailer to the final
+GFX/Compute submission in acd_kext_submit() when armed by the caller's
+thread-local slot.
+
+This eliminates an extra user-to-kernel IOConnectCallMethod round trip
+per direct-scanout desktop frame while keeping VCN video submissions
+completely untouched.
+---
+ src/amd/common/darwin/ac_darwin_kext.c        | 81 +++++++++++++++++--
+ src/amd/common/darwin/ac_darwin_kext.h        |  2 +
+ .../winsys/amdgpu/radv_darwin_scanout.c       |  6 ++
+ .../winsys/amdgpu/radv_darwin_scanout.h       |  2 +
+ 4 files changed, 84 insertions(+), 7 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+index bdac135..7e9aa2e 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -519,10 +519,45 @@ acd_cs_plan_init(struct acd_cs_plan *plan, uint32_t ctx_id, uint32_t bo_list_han
+    return r;
+ }
+ 
++#define ACD_PHXN_CS_HAS_DIRECT_COMMIT        (1u << 1)
++#define ACD_PHXN_DIRECT_COMMIT_PIGGYBACK_VER 1u
++#define ACD_PHXN_CS_DC_OUT_COMMITTED         (1ull << 0)
++#define ACD_PHXN_CS_DC_OUT_ERR_SHIFT         32u
++
++struct acd_phxn_direct_commit_piggyback {
++   uint32_t abi_version;
++   uint32_t flags;
++   uint32_t surface_id;
++   uint32_t slot_idx;
++   uint64_t lease_id;
++};
++_Static_assert(sizeof(struct acd_phxn_direct_commit_piggyback) == 24u, "p3k2 trailer size");
++
++struct acd_direct_commit_tls {
++   uint32_t surface_id;
++   uint32_t slot_idx;
++   uint64_t lease_id;
++   uint8_t armed;
++   uint8_t consumed;
++   uint8_t committed;
++   uint8_t pad;
++   uint32_t commit_err;
++};
++_Static_assert(sizeof(struct acd_direct_commit_tls) == 24u, "p3k2 tls size");
++
++static _Thread_local struct acd_direct_commit_tls *t_direct_commit_tls = NULL;
++
++void
++acd_kext_set_direct_commit_tls(void *slot)
++{
++   t_direct_commit_tls = (struct acd_direct_commit_tls *)slot;
++}
++
+ int
+ acd_kext_submit(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t *last_seqno)
+ {
+-   uint8_t buf[sizeof(struct n48n_cs_in) + N48N_MAX_IBS * sizeof(struct n48n_cs_ib)];
++   uint8_t buf[sizeof(struct n48n_cs_in) + N48N_MAX_IBS * sizeof(struct n48n_cs_ib) +
++               sizeof(struct acd_phxn_direct_commit_piggyback)];
+    uint64_t seq = 0;
+ 
+    if (plan->n_ibs == 0)
+@@ -544,18 +579,50 @@ acd_kext_submit(struct acd_kext *k, const struct acd_cs_plan *plan, uint64_t *la
+          hdr.fence_handle = plan->fence_handle;
+          hdr.fence_offset = plan->fence_offset;
+       }
++      size_t in_sz = sizeof(hdr) + n * sizeof(struct n48n_cs_ib);
++      struct acd_direct_commit_tls *dc_tls = NULL;
++      if (last && plan->has_fence && t_direct_commit_tls && t_direct_commit_tls->armed &&
++          plan->ibs[off].ip_type != AMDGPU_HW_IP_VCN_ENC &&
++          (plan->ibs[off].ip_type == AMDGPU_HW_IP_GFX || plan->ibs[off].ip_type == AMDGPU_HW_IP_COMPUTE)) {
++         dc_tls = t_direct_commit_tls;
++         dc_tls->armed = 0u;
++         dc_tls->consumed = 1u;
++         hdr.flags |= ACD_PHXN_CS_HAS_DIRECT_COMMIT;
++         struct acd_phxn_direct_commit_piggyback trailer = {
++            .abi_version = ACD_PHXN_DIRECT_COMMIT_PIGGYBACK_VER,
++            .flags = 0u,
++            .surface_id = dc_tls->surface_id,
++            .slot_idx = dc_tls->slot_idx,
++            .lease_id = dc_tls->lease_id,
++         };
++         memcpy(buf + in_sz, &trailer, sizeof(trailer));
++         in_sz += sizeof(trailer);
++      }
+       memcpy(buf, &hdr, sizeof(hdr));
+       memcpy(buf + sizeof(hdr), plan->ibs + off, n * sizeof(struct n48n_cs_ib));
+ 
+-      uint64_t sout[1] = {0};
+-      uint32_t nout = 1;
++      uint64_t sout[2] = {0, 0};
++      uint32_t nout = dc_tls ? 2u : 1u;
+       acd_sfence();
+-      int r = kcall(k, ACD_SEL_SUBMIT, NULL, 0, buf, sizeof(hdr) + n * sizeof(struct n48n_cs_ib), sout, &nout,
+-                    NULL, NULL);
++      int r = kcall(k, ACD_SEL_SUBMIT, NULL, 0, buf, in_sz, sout, &nout, NULL, NULL);
+       if (r)
+          return r;
+-      if (nout != 1)
+-         return -EIO;
++      if (dc_tls) {
++         if (nout < 1u || nout > 2u)
++            return -EIO;
++         if (nout == 2u) {
++            if ((sout[1] & ACD_PHXN_CS_DC_OUT_COMMITTED) != 0ull) {
++               dc_tls->committed = 1u;
++               dc_tls->commit_err = 0u;
++            } else {
++               dc_tls->committed = 0u;
++               dc_tls->commit_err = (uint32_t)(sout[1] >> ACD_PHXN_CS_DC_OUT_ERR_SHIFT);
++            }
++         }
++      } else {
++         if (nout != 1u)
++            return -EIO;
++      }
+       seq = sout[0];
+    }
+    *last_seqno = seq;
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+index eee3a5c..2d7c0e6 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -215,6 +215,8 @@ int acd_kext_scan_release(struct acd_kext *k, uint64_t out[2]);
+ int acd_kext_call(struct acd_kext *k, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
+                   uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
+ 
++void acd_kext_set_direct_commit_tls(void *slot);
++
+ uint64_t acd_kext_now_ns(struct acd_kext *k);
+ 
+ #ifdef __cplusplus
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+index 4d77a6f..4d1905e 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+@@ -72,6 +72,12 @@ radv_darwin_set_service_class(const char *cls)
+    return acd_kext_set_service_class(cls);
+ }
+ 
++API void
++radv_darwin_set_direct_commit_tls(void *slot)
++{
++   acd_kext_set_direct_commit_tls(slot);
++}
++
+ API int
+ radv_darwin_scanout_query(VkDevice dev, struct n48n_scan_query *q)
+ {
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+index 4ec1756..ecc370d 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+@@ -44,6 +44,8 @@ int radv_darwin_n48n_bo_handle(VkDevice dev, VkDeviceMemory mem, uint32_t *handl
+  * vkCreateInstance (the connection is opened when the physical devices are enumerated); it is process-wide. No VkDevice is needed. */
+ int radv_darwin_set_service_class(const char *cls);
+ 
++void radv_darwin_set_direct_commit_tls(void *slot);
++
+ #ifdef __cplusplus
+ }
+ #endif

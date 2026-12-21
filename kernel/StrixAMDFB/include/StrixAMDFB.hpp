@@ -5,6 +5,8 @@
 
 class StrixAMDFB;
 class StrixAMDFBExt;
+struct StrixPipeColorState;
+struct StrixPipeColorV1;
 
 // ============================================================================
 // StrixBacklightHandler: Native Kernel IODisplayParameterHandler
@@ -184,6 +186,7 @@ private:
     uint32_t                fCurModeHeight;
     StrixAMDFBExt *         fExtFb;
     bool                    fNoExt;
+    StrixPipeColorState *   fPipeColor;
 
     uint8_t                 fEdid[kMaxEdidBytes];
     uint32_t                fEdidLen;
@@ -312,6 +315,9 @@ public:
     bool setXdrPeakMode(bool enable);
     void refreshHdrHardwareState(bool forceReload);
     void wakeRefresh(void);
+    IOReturn setPipeColor(const StrixPipeColorV1 *pc);
+    void pipeColorReapply(void);
+    void pipeColorStatus(char *buf, size_t len);
     void persistSdrMillinits(void);    // 1.5.1: thread call target, writes fSavedSdrMillinits to NVRAM
 
 private:
@@ -352,6 +358,9 @@ private:
     static void standaloneVblFire(void *param0, void *param1);
     bool applyHardwareCscLocked(uint32_t rS213, uint32_t gS213, uint32_t bS213);
     bool applyPqGamutLocked(bool forceSetA);
+    bool applyColorLocked(bool forceSetA, bool touchGamcor);
+    bool loadGamcorLocked(bool forceRamA, uint32_t *ctrlOut);
+    bool pipeColorOwnsGamut(void) const;
     bool switchRefreshModeHardware(IODisplayModeID targetMode);
     void publishTimingRange(void);
     void publishScalerInfo(void);

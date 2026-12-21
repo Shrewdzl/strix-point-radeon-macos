@@ -11,6 +11,7 @@
 #include <os/lock.h>
 #include <pthread.h>
 #include "nvmtl_vk.h"
+#include "nvmtl_surf_deps.h"
 #include "nvmtl_multiview.h"
 #include "nvmtl_caps_query.h"
 #include "nvmtl_sparse_query.h"
@@ -69,6 +70,7 @@ typedef struct {
   uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+  uint32_t _surfId;
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
   void *_hostImp;                      // round 57: the shared import _hostBuf is a copy of (released, not destroyed)
@@ -76,6 +78,11 @@ typedef struct {
   BOOL _srcWarm;                       // round 76: the surface's pages were asked into this process's map (madvise WILLNEED) once
   BOOL _wsShadow;                      // round 139: a tiled private image standing for WindowServer's assembly surface (nvmtl_ws_shadow_want)
   uint64_t _shdLastOut;                // round 139b: when the shadow was last copied to the surface's pages (lazy copy-out)
+  BOOL _shdLazySkipped;                // lazy mode skipped at least one write since last copy-out; next eager copy flushes full surface
+  BOOL _directSysramStale;             // direct VRAM scanout skipped imp->hb; next fallback flushes full surface
+  BOOL _directNonShadowSeen;           // non-shadow CPU-page wrapper seen for this IOSurface
+  uint64_t _directLastSyncNs;          // last full-frame write to imp->hb (for sync_ms periodic refresh)
+  _Atomic uint64_t _wsWriteGen;        // monotonic write generation for fused diff prevTex freshness
   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
   nvk_image _rtShadowHost;
   BOOL _rtShadow;
@@ -195,6 +202,138 @@ typedef struct {
   uint8_t _capacityInit;
 } @end
 struct nvmtl_snap_batch_state;
+#define NVMTL_SD_DIRTY_MAX_RECTS 4u
+#define NVMTL_SD_FULL_AREA_PCT   75u
+typedef struct nvmtl_sd_rect {
+  uint32_t x0, y0, x1, y1;
+} nvmtl_sd_rect;
+typedef struct nvmtl_sd_region {
+  uint8_t full;
+  uint8_t count;
+  uint16_t pad;
+  nvmtl_sd_rect r[NVMTL_SD_DIRTY_MAX_RECTS];
+} nvmtl_sd_region;
+static inline uint64_t nvmtl_sd_rect_area(const nvmtl_sd_rect *rc) {
+  return (uint64_t)(rc->x1 - rc->x0) * (uint64_t)(rc->y1 - rc->y0);
+}
+static inline uint64_t nvmtl_sd_rect_overlap_area(const nvmtl_sd_rect *a, const nvmtl_sd_rect *b) {
+  const uint32_t ix0 = a->x0 > b->x0 ? a->x0 : b->x0;
+  const uint32_t iy0 = a->y0 > b->y0 ? a->y0 : b->y0;
+  const uint32_t ix1 = a->x1 < b->x1 ? a->x1 : b->x1;
+  const uint32_t iy1 = a->y1 < b->y1 ? a->y1 : b->y1;
+  if (ix0 >= ix1 || iy0 >= iy1) return 0ull;
+  return (uint64_t)(ix1 - ix0) * (uint64_t)(iy1 - iy0);
+}
+static inline nvmtl_sd_rect nvmtl_sd_rect_bbox(const nvmtl_sd_rect *a, const nvmtl_sd_rect *b) {
+  nvmtl_sd_rect u;
+  u.x0 = a->x0 < b->x0 ? a->x0 : b->x0;
+  u.y0 = a->y0 < b->y0 ? a->y0 : b->y0;
+  u.x1 = a->x1 > b->x1 ? a->x1 : b->x1;
+  u.y1 = a->y1 > b->y1 ? a->y1 : b->y1;
+  return u;
+}
+static inline uint64_t nvmtl_sd_rect_merge_waste(const nvmtl_sd_rect *a, const nvmtl_sd_rect *b) {
+  const nvmtl_sd_rect u = nvmtl_sd_rect_bbox(a, b);
+  const uint64_t ua = nvmtl_sd_rect_area(&u);
+  const uint64_t covered = nvmtl_sd_rect_area(a) + nvmtl_sd_rect_area(b) - nvmtl_sd_rect_overlap_area(a, b);
+  return ua > covered ? (ua - covered) : 0ull;
+}
+static inline void nvmtl_sd_region_coalesce(nvmtl_sd_region *reg, uint32_t w, uint32_t h) {
+  if (!reg || reg->full) return;
+  int merged = 1;
+  while (merged && reg->count > 1u) {
+    merged = 0;
+    for (uint32_t i = 0u; i < reg->count && !merged; i++) {
+      for (uint32_t j = i + 1u; j < reg->count; j++) {
+        const int strictOverlap =
+            (reg->r[i].x0 < reg->r[j].x1 && reg->r[j].x0 < reg->r[i].x1 &&
+             reg->r[i].y0 < reg->r[j].y1 && reg->r[j].y0 < reg->r[i].y1);
+        if (strictOverlap || nvmtl_sd_rect_merge_waste(&reg->r[i], &reg->r[j]) <= 65536ull) {
+          reg->r[i] = nvmtl_sd_rect_bbox(&reg->r[i], &reg->r[j]);
+          for (uint32_t k = j + 1u; k < reg->count; k++) reg->r[k - 1u] = reg->r[k];
+          reg->count--;
+          merged = 1;
+          break;
+        }
+      }
+    }
+  }
+  uint64_t totalPx = 0ull;
+  for (uint32_t i = 0u; i < reg->count; i++) totalPx += nvmtl_sd_rect_area(&reg->r[i]);
+  const uint64_t screenPx = (uint64_t)w * (uint64_t)h;
+  if (screenPx > 0ull && totalPx * 100ull > (uint64_t)NVMTL_SD_FULL_AREA_PCT * screenPx) {
+    reg->full = 1u;
+    reg->count = 0u;
+  } else if (reg->count == 1u && reg->r[0].x0 == 0u && reg->r[0].y0 == 0u &&
+             reg->r[0].x1 == w && reg->r[0].y1 == h) {
+    reg->full = 1u;
+    reg->count = 0u;
+  }
+}
+static inline void nvmtl_sd_region_add(nvmtl_sd_region *dst, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t w, uint32_t h) {
+  if (!dst || !w || !h || dst->full) return;
+  if (x1 > w) x1 = w;
+  if (y1 > h) y1 = h;
+  if (x0 >= x1 || y0 >= y1) return;
+  if (x0 == 0u && y0 == 0u && x1 == w && y1 == h) {
+    dst->full = 1u;
+    dst->count = 0u;
+    return;
+  }
+  const nvmtl_sd_rect cand = { x0, y0, x1, y1 };
+  for (uint32_t i = 0u; i < dst->count; i++) {
+    if (cand.x0 >= dst->r[i].x0 && cand.y0 >= dst->r[i].y0 &&
+        cand.x1 <= dst->r[i].x1 && cand.y1 <= dst->r[i].y1) {
+      return;
+    }
+  }
+  if (dst->count < NVMTL_SD_DIRTY_MAX_RECTS) {
+    dst->r[dst->count++] = cand;
+    nvmtl_sd_region_coalesce(dst, w, h);
+    return;
+  }
+  nvmtl_sd_rect tmp[NVMTL_SD_DIRTY_MAX_RECTS + 1u];
+  for (uint32_t i = 0u; i < NVMTL_SD_DIRTY_MAX_RECTS; i++) tmp[i] = dst->r[i];
+  tmp[NVMTL_SD_DIRTY_MAX_RECTS] = cand;
+  uint32_t bestA = 0u, bestB = 1u;
+  uint64_t bestWaste = UINT64_MAX;
+  for (uint32_t a = 0u; a < NVMTL_SD_DIRTY_MAX_RECTS + 1u; a++) {
+    for (uint32_t b = a + 1u; b < NVMTL_SD_DIRTY_MAX_RECTS + 1u; b++) {
+      const uint64_t waste = nvmtl_sd_rect_merge_waste(&tmp[a], &tmp[b]);
+      if (waste < bestWaste) {
+        bestWaste = waste;
+        bestA = a;
+        bestB = b;
+      }
+    }
+  }
+  tmp[bestA] = nvmtl_sd_rect_bbox(&tmp[bestA], &tmp[bestB]);
+  uint32_t outIdx = 0u;
+  for (uint32_t i = 0u; i < NVMTL_SD_DIRTY_MAX_RECTS + 1u; i++) {
+    if (i == bestB) continue;
+    dst->r[outIdx++] = tmp[i];
+  }
+  dst->count = (uint8_t)outIdx;
+  nvmtl_sd_region_coalesce(dst, w, h);
+}
+static inline void nvmtl_sd_region_union(nvmtl_sd_region *dst, const nvmtl_sd_region *src, uint32_t w, uint32_t h) {
+  if (!dst || !src || dst->full) return;
+  if (src->full) {
+    dst->full = 1u;
+    dst->count = 0u;
+    return;
+  }
+  for (uint32_t i = 0u; i < src->count; i++) {
+    nvmtl_sd_region_add(dst, src->r[i].x0, src->r[i].y0, src->r[i].x1, src->r[i].y1, w, h);
+  }
+}
+static inline uint64_t nvmtl_sd_region_area(const nvmtl_sd_region *reg, uint32_t w, uint32_t h) {
+  if (!reg || !w || !h) return 0ull;
+  if (reg->full) return (uint64_t)w * (uint64_t)h;
+  uint64_t sum = 0ull;
+  for (uint32_t i = 0u; i < reg->count; i++) sum += nvmtl_sd_rect_area(&reg->r[i]);
+  return sum;
+}
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
   NSMutableDictionary *_userDictionary;
@@ -206,7 +345,19 @@ struct nvmtl_snap_batch_state;
   NSMutableSet *_resources;
   NSMutableSet *_surfDirty;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
+  void *_surfOwFast[4];
+  uint8_t _surfOwFastN;
+  struct { uintptr_t tex; uint32_t seed; uint32_t pad; } _surfInSeen[64];
+  nvmtl_surf_dep_set _surfDeps;  // IOSurface read/write SIDs for cross-queue q1->q3 sync
   void *_shdT[4]; uint32_t _shdR[4][4]; uint32_t _shdN; BOOL _shdOverflow;   // round 139: written rectangle of each shadow surface, this part
+  nvmtl_sd_region _shdReg[4];          // 4-rect disjoint dirty region per shadow surface
+  NSMutableSet *_wsShdDeferred;        // ws-shadow textures deferred across non-signaling split parts in this CB
+  uint32_t _wsFwdRenderPasses;          // render encoders recorded in this CB
+  uint32_t _wsFwdFragWsShadowCount;     // fragment binds of _wsShadow root textures
+  uint32_t _wsFwdFragOtherTexCount;     // fragment binds of non-_wsShadow textures
+  void *_wsFwdFragWsShadowSrc;          // unique sampled _wsShadow root ((void*)1 if >1 distinct)
+  uint32_t _wsFwdFragWsShadowW, _wsFwdFragWsShadowH;
+  MTLPixelFormat _wsFwdFragWsShadowFmt;
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
   CFTimeInterval _gpuStart, _gpuEnd;
@@ -218,12 +369,15 @@ struct nvmtl_snap_batch_state;
   NSUInteger _nextSubmit;
   id _reservation;
   NSCondition *_completionCondition;
+  _Atomic uint32_t _completionWaiters;
   dispatch_group_t _callbackGroup, _scheduledGroup;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
   BOOL _scheduledGroupActive, _callbackGroupActive;
   BOOL _allowInlineScheduled;
   uint8_t _scheduledNoHandlers;
   BOOL _wsDeferSafe, _allPartsSubmitted;
+  BOOL _wsFinishUnsafe;
+  BOOL _wsFinishPipeSafe;
   uint8_t _wsDeferWhy;          // 0 safe, 1 VRAM IOSurface target, 2 written host copy, 3 scheduled after publish, 4 strict/sync-out shadow
   BOOL _wsShadowOnly;           // safe, with written managed shadows only (deferred since the shadow rule)
   uint32_t _wsDeferWhyFmt, _wsDeferWhyW, _wsDeferWhyH;
@@ -232,7 +386,7 @@ struct nvmtl_snap_batch_state;
   struct nvmtl_snap_batch_state *_snapBatch;
   uint32_t _snapBatchUsers;
   os_unfair_lock _snapBatchLock;
-  uintptr_t _seenRes[128];
+  uintptr_t _seenRes[128][2];
   uint32_t _seenResCount;
   uint8_t _encDynInited;
   uint8_t _encDynDirty;
@@ -322,8 +476,9 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 #define NVMTL_NSAMP_TRACK 16
 #endif
 #ifndef NVMTL_SNAP_BATCH_MAX
-#define NVMTL_SNAP_BATCH_MAX 32
+#define NVMTL_SNAP_BATCH_MAX 64
 #endif
+#include "nvmtl_p0_snap_logic.h"
 typedef struct {
   uint16_t slot;
   uint8_t col;
@@ -383,6 +538,7 @@ typedef struct {
   NSUInteger _visOffset;
   NSMutableArray *_visRecords;
   id _snapLease;
+  nvmtl_snap_sync_state _snapSync;
   NSString *_label;
   NVMTLRenderPipelineState *_tilePs;
   NVMTLRenderTileState *_tileState;
@@ -418,7 +574,9 @@ typedef struct {
   uint32_t _vbufBytesMask;
   uint32_t _fbufBytesMask;
   struct nvmtl_snap_batch_state *_snapBatch;
+  NSString *_label;
   uint8_t _snapBatchCount;
+  uint16_t _snapBatchDirtyMask;
   BOOL _snapBatchStateDirty;
   BOOL _flushingSnapBatch;
   BOOL _snapBatchBarrierPending;
@@ -445,6 +603,7 @@ extern void nvmtl_vk_static_note(nvk_cmdbuf *cmdBuf, uint32_t set, const void *t
 NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function);
 void nvmtl_pso_emb_prepare(__unsafe_unretained NVMTLRenderPipelineState *pipeState);
 void nvmtl_bind_embedded_render(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLRenderPipelineState *pipeState, NVMTLBuffer *__unsafe_unretained const *vbufAt, const NSUInteger *vbufOff, NVMTLBuffer *__unsafe_unretained const *fbufAt, const NSUInteger *fbufOff);
+BOOL nvmtl_embedded_aliases_pass_col(__unsafe_unretained NVMTLRenderPipelineState *pipeState, const nvk_pass *pass, NVMTLBuffer *__unsafe_unretained const *vbufAt, const NSUInteger *vbufOff, NVMTLBuffer *__unsafe_unretained const *fbufAt, const NSUInteger *fbufOff);
 void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
 void nvmtl_bind_embedded_enc(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, __unsafe_unretained NVMTLComputeCommandEncoder *enc);
 // the NSArray form of one binding ({buffer, offset} or {buffer, offset, length, base}), for the few readers that want it

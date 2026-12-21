@@ -27,9 +27,9 @@ A short overview of the components and how they start. For build instructions se
 
 | Kext | Version | Role |
 |---|---|---|
-| `PhxBringup.kext` | 1.0.83 | Core GPU driver: PCI, firmware loading through the PSP, SMU power management, memory, command rings, fences, adaptive clocks, video engine. Loaded by OpenCore. |
-| `StrixAMDFB.kext` | 1.9.0 | Framebuffer for the internal eDP panel and external HDMI: EDID, timings, backlight, HDR. Installed in the Auxiliary Kernel Collection. |
-| `PhxAccel.kext` | 0.1 | IOAccelerator bridge that lets WindowServer and Metal use the GPU. Installed in the Auxiliary Kernel Collection. PolyForm Noncommercial. |
+| `PhxBringup.kext` | 1.0.90 | Core GPU driver: PCI, firmware loading through the PSP, SMU power management, memory, command rings, fences, zero-SDMA 3-slot direct scanout & submit piggyback, VBL background burst pacing (`bg_pace_v2`), adaptive clocks, video engine. Loaded by OpenCore. |
+| `StrixAMDFB.kext` | 1.9.0 (source) / 1.8.0 (prebuilt) | Framebuffer for the internal eDP panel and external HDMI: EDID, timings, backlight, HDR, hardware LUT & Night Shift pipe colour (`StrixPipeColor`). Installed in the Auxiliary Kernel Collection. |
+| `PhxAccel.kext` | 0.1 | IOAccelerator bridge with hardware LUT negotiation (`debug.phxagdc_lut`), pipe colour forwarding, release-mode surface pacing, and zero-SDMA direct flip handoff. Installed in the Auxiliary Kernel Collection. PolyForm Noncommercial. |
 
 ### Userspace (`userspace/`)
 
@@ -38,8 +38,8 @@ A short overview of the components and how they start. For build instructions se
 | `mesboot` | Starts the GPU microcontrollers (MES, RLC) and the VCN video engine, then hands the rings to the kext |
 | `phxwake_fast` / `phxwaked` | Fast single-process GPU and VCN bring-up at boot and after S4 wake |
 | `phxctl`, `fwplan`, `regdump96` | Command-line helpers: talk to the kext, plan firmware loading, read-only register dumps |
-| `NVMTLDriver` | Metal userspace plugin translating Metal to Vulkan (with NullMoth v3.2 translator, dual-worker shader precompilation, accurate CU reporting and 321-slot descriptor arrays). PolyForm Noncommercial |
-| `mesa-patches/` | Patches (`0001..0013`) that make Mesa RADV run on macOS against `PhxBringup`, including Darwin `BO_HANDLES` skip optimization |
+| `NVMTLDriver` | Metal userspace plugin translating Metal to Vulkan (NullMoth v3.2 translator, single-pass fused GPU DCC-Diff direct scanout, native RADV submit piggyback, Zen 5 P-core affinity, dual-worker shader precompilation, accurate CU reporting, 321-slot descriptor arrays). PolyForm Noncommercial |
+| `mesa-patches/` | Patches (`0001..0017`) that make Mesa RADV run on macOS against `PhxBringup`, including direct-commit TLS piggyback export and PM4 stream deduplication/clear optimizations (`-35%` to `-52%`) |
 | `vkshim` | Small Vulkan loader (`libvulkan.dylib`) used by FFmpeg |
 | `libvcnvt`, `StrixVCNDecoder`, `StrixVCNEncoder` | VideoToolbox hardware decode (with B-frame decode-order output and full/video-range LUT conversion) and encode on VCN 4.0.5 via FFmpeg Vulkan Video |
 | `ffmpeg-build/` | Build recipe for the FFmpeg 8 shared libraries |

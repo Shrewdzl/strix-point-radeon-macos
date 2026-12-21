@@ -8,7 +8,7 @@ BUILD_DIR="${BUILD_DIR:-$HERE/build}"
 OUT="$BUILD_DIR/PhxBringup.kext"
 mkdir -p "$OUT/Contents/MacOS"
 
-CFLAGS=(-arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc -mno-sse
+CFLAGS=(-arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common -nostdinc -mno-sse -mno-sse2 -mno-mmx -mno-avx
   -I"$KRNL_INC" -I"$COMMON_INC" -I"$HERE" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -Os
   -Wall -Wextra -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -Wno-deprecated-declarations)
 

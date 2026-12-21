@@ -8,7 +8,7 @@
 
 如果使用的是[机械革命 星耀 14 EFI](https://github.com/Shrewdzl/MECHREVO-XingYao14-H365-macOS26-EFI)，以下设置已经配好，可直接跳到第 2 步。
 
-1. 将 Release 包内 `kexts/PhxBringup.kext` 复制到 `EFI/OC/Kexts/`，并在 `Kernel → Add` 中添加。
+1. 将 Release 包内 `kexts/PhxBringup.kext`（`1.0.90`）复制（或覆盖更新）到 `EFI/OC/Kexts/`，并在 `Kernel → Add` 中确认已启用。
 2. 确认 `Lilu.kext` 与 `AMFIPass.kext` 已存在并启用。
 3. 在 `NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82` 下：
    - `boot-args` 包含 `phxdebug=1 -amfipassbeta ipc_control_port_options=0`
@@ -21,11 +21,11 @@
 
 ## 2. 安装 Release 包
 
-从 [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases) 下载 `strix-point-radeon-macos-v1.1-preview.tar.gz` 与 `.sha256` 文件，解压后两步即可安装：
+从 [Releases](https://github.com/Shrewdzl/strix-point-radeon-macos/releases) 下载 `strix-point-radeon-macos-v1.2-preview.tar.gz` 与 `.sha256` 文件，解压后两步即可安装：
 
 ```bash
-tar -xzf strix-point-radeon-macos-v1.1-preview.tar.gz
-cd strix-point-radeon-macos-v1.1-preview && sudo ./install.sh
+tar -xzf strix-point-radeon-macos-v1.2-preview.tar.gz
+cd strix-point-radeon-macos-v1.2-preview && sudo ./install.sh
 ```
 
 新手也可以直接双击解压目录里的 `Install-GPU-Driver.command` 启动终端向导安装。
@@ -33,8 +33,8 @@ cd strix-point-radeon-macos-v1.1-preview && sudo ./install.sh
 可选的校验与预演命令：
 
 ```bash
-shasum -a 256 -c strix-point-radeon-macos-v1.1-preview.tar.gz.sha256
-cd strix-point-radeon-macos-v1.1-preview
+shasum -a 256 -c strix-point-radeon-macos-v1.2-preview.tar.gz.sha256
+cd strix-point-radeon-macos-v1.2-preview
 shasum -a 256 -c SHA256SUMS.txt
 
 ./install.sh status          # 一行查看驱动/Metal/VCN 状态与详细诊断

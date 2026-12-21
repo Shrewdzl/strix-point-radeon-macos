@@ -55,7 +55,8 @@ These need large upstream source trees and are built separately.
 Notes:
 
 - `NVMTLDriver.bundle` also needs NullMoth's shader translator `libnvmtl_translate.dylib` (LGPL-3.0-or-later) and the `air-runtime/` libraries (`libLLVM.dylib`, `libzstd.1.dylib`). Place the binary in `Contents/MacOS/` and use `userspace/NVMTLDriver/Info.plist`. Sources and licenses are listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
-- Build Mesa with `-Dvideo-codecs=all` so that both hardware decode and hardware encode are available.
+- `userspace/NVMTLDriver/build.sh` and `kernel/PhxBringup/build.sh` automatically pick up the shared direct-scanout ABI header from `common/include/phx_scanout_direct_abi.h`.
+- Apply all patches `0001..0017` in `userspace/mesa-patches/` on top of Mesa `f5cb8ee` + Cobalt64 `0001..0009` and build with `-Dvideo-codecs=all` so that direct-commit piggyback, PM4 optimizations, and VCN 4.0.5 hardware decode/encode are all enabled.
 - Pair FFmpeg's `lib/` directory with the `libvulkan.dylib` produced by `userspace/vkshim/build.sh`.
 
 ## 4. Installing Your Build

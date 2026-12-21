@@ -15,7 +15,6 @@
 #include <kern/thread_call.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
-#include <mach/vm_param.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "rdna3_chip.h"
 #include <IOKit/IORangeAllocator.h>
@@ -214,8 +213,7 @@ class PhxAMDFB : public IOFramebuffer {
     // PhxBringup -- so VRAM here is physically contiguous system memory (the 780M has no other kind) and a GPU address
     // is a number from a private range that never enters a page table. Without them every surface_flush WindowServer
     // makes failed ("failed to alloc GART space"), 30 times a second, and no frame reached the panel (2026-10-20).
-    static constexpr uint64_t kVaBase = 0x100000000000ull, kVaSize = 1ull << 40;
-    uint64_t fVramCap = 1024ull << 20;
+    static constexpr uint64_t kVaBase = 0x100000000000ull, kVaSize = 1ull << 40, kVramCap = 1024ull << 20;
     IORangeAllocator *fVa = nullptr;
     volatile SInt64 fVramBytes = 0;
     volatile SInt32 fHandles = 0;
@@ -224,32 +222,14 @@ class PhxAMDFB : public IOFramebuffer {
     // by one, a 16 MB surface found no contiguous run hours into a session, and when WindowServer re-allocated its frame
     // on display wake the panel kept the frame from before the display slept (2026-10-21). An allocation is a
     // sub-descriptor of the pool (its handle); past the pool each one is contiguous memory of its own, as before.
+    static constexpr uint64_t kPoolTry[3] = { 512ull << 20, 256ull << 20, 128ull << 20 };
     IOBufferMemoryDescriptor *fPool = nullptr;
     IORangeAllocator *fPoolRange = nullptr;
     uint8_t *fPoolKva = nullptr;
     uint64_t fPoolPhys = 0, fPoolBytes = 0;
 
     void poolInit() {
-        const uint64_t hostRam = max_mem;
-        uint64_t poolTry[3];
-        if (hostRam >= (24ull << 30)) {
-            fVramCap = 1024ull << 20;
-            poolTry[0] = 512ull << 20;
-            poolTry[1] = 256ull << 20;
-            poolTry[2] = 128ull << 20;
-        } else if (hostRam >= (12ull << 30)) {
-            fVramCap = 512ull << 20;
-            poolTry[0] = 256ull << 20;
-            poolTry[1] = 128ull << 20;
-            poolTry[2] = 64ull << 20;
-        } else {
-            fVramCap = 256ull << 20;
-            poolTry[0] = 128ull << 20;
-            poolTry[1] = 64ull << 20;
-            poolTry[2] = 32ull << 20;
-        }
-        for (uint32_t tryIdx = 0; tryIdx < 3u; tryIdx++) {
-            const uint64_t bytes = poolTry[tryIdx];
+        for (uint64_t bytes : kPoolTry) {
             IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
                 kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x0000FFFFFFFFF000ull);
             if (b && b->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(b);
@@ -258,12 +238,10 @@ class PhxAMDFB : public IOFramebuffer {
             if (!fPoolRange) { b->complete(); b->release(); return; }
             fPool = b; fPoolKva = (uint8_t *)b->getBytesNoCopy(); fPoolBytes = bytes;
             fPoolPhys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-            PFBLOG("VRAM pool: %llu MB at phys 0x%llx (host_ram=%llu MB, cap=%llu MB)",
-                   bytes >> 20, fPoolPhys, hostRam >> 20, fVramCap >> 20);
+            PFBLOG("VRAM pool: %llu MB at phys 0x%llx", bytes >> 20, fPoolPhys);
             return;
         }
-        PFBLOG("VRAM pool: no contiguous run of %llu MB or less, every allocation on its own (cap=%llu MB)",
-               poolTry[2] >> 20, fVramCap >> 20);
+        PFBLOG("VRAM pool: no contiguous run of %llu MB or less, every allocation on its own", kPoolTry[2] >> 20);
     }
     void poolFree() {
         OSSafeReleaseNULL(fPoolRange);
@@ -284,9 +262,9 @@ class PhxAMDFB : public IOFramebuffer {
     IOReturn vramAlloc(NVRMVramRequest *r) {
         if (!r || r->version != NVRM_VRAM_ABI_VERSION || !r->size) return kIOReturnBadArgument;
         const uint64_t bytes = round_page_64(r->size);
-        if ((uint64_t)OSAddAtomic64((SInt64)bytes, &fVramBytes) + bytes > fVramCap) {
+        if ((uint64_t)OSAddAtomic64((SInt64)bytes, &fVramBytes) + bytes > kVramCap) {
             OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
-            if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes refused, %lld already out (cap %llu)", bytes, fVramBytes, fVramCap);
+            if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes refused, %lld already out (cap %llu)", bytes, fVramBytes, kVramCap);
             return kIOReturnNoMemory;
         }
         if (poolAlloc(r, bytes)) {
@@ -822,114 +800,33 @@ static int phxfb_remeasure_sysctl SYSCTL_HANDLER_ARGS
 
 // One boot per arming: `nvram phxfb-boot=1` lets the next start take the panel, and start removes the variable and
 // commits NVRAM at once, so a boot that panics after this point comes back on the firmware framebuffer without hands.
-static void consumeOptionalBootArming()
+static bool takeBootArming()
 {
     IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
-    if (!opts) return;
+    if (!opts) return false;
     OSObject *o = opts->copyProperty("phxfb-boot");
     const bool armed = o != nullptr;
     bool stuck = false;
     OSSafeReleaseNULL(o);
     if (armed) {
         opts->removeProperty("phxfb-boot");
+        // the forced commit: the throttled one (IONVRAM-SYNCNOW) left the variable in flash once, and the boot after a
+        // panic took the panel again (2026-10-20)
         if (OSString *why = OSString::withCString("phxfb")) { opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", why); why->release(); }
         o = opts->copyProperty("phxfb-boot");
         stuck = o != nullptr;
-        PFBLOG("NVRAM phxfb-boot consumed (%s)", stuck ? "still set (non-writable NVRAM)" : "removed and committed");
+        PFBLOG("NVRAM phxfb-boot taken (%s)", stuck ? "STILL SET: removal refused, not taking the panel" : "removed and committed");
         OSSafeReleaseNULL(o);
     }
     opts->release();
-}
-
-static bool verifyConsoleBarCandidate(IODeviceMemory *barMem, uint32_t barIdx, uint64_t barOff,
-                                      const volatile uint32_t *consoleWords, uint64_t frameBytes)
-{
-    const uint32_t probeBytes = 64u * 1024u;
-    const uint32_t probeWords = probeBytes / 4u;
-    if (!barMem || !consoleWords || (barOff & static_cast<uint64_t>(PAGE_MASK)) != 0ull)
-        return false;
-    const uint64_t barLen = barMem->getLength();
-    if (barOff >= barLen || frameBytes > barLen - barOff || probeBytes > barLen - barOff)
-        return false;
-    IODeviceMemory *subMem = IODeviceMemory::withSubRange(barMem, barOff, probeBytes);
-    IOMemoryMap *barMap = subMem ? subMem->map(kIOMapInhibitCache) : nullptr;
-    OSSafeReleaseNULL(subMem);
-    if (!barMap)
-        return false;
-    const volatile uint32_t *barWords = reinterpret_cast<const volatile uint32_t *>(barMap->getVirtualAddress());
-    uint32_t sameCount = 0u;
-    uint32_t nonZeroCount = 0u;
-    for (uint32_t wordIdx = 0u; wordIdx < probeWords; wordIdx++) {
-        const uint32_t conWord = consoleWords[wordIdx];
-        const uint32_t barWord = barWords[wordIdx];
-        if (conWord == barWord)
-            sameCount++;
-        if (conWord != 0u)
-            nonZeroCount++;
-    }
-    PFBLOG("BAR index %u at 0x%llx+0x%llx: %u of %u words match the console (%u non-zero)", barIdx,
-           static_cast<unsigned long long>(barMem->getPhysicalAddress()),
-           static_cast<unsigned long long>(barOff), sameCount, probeWords, nonZeroCount);
-    barMap->release();
-    return sameCount == probeWords && nonZeroCount != 0u;
-}
-
-static bool probeDcnGopOffset(IOPCIDevice *pciDev, uint64_t *offsetOut)
-{
-    if (!pciDev || !offsetOut)
-        return false;
-    const rdna3_chip *chip = rdna3_chip_for_pci(pciDev->configRead16(kIOPCIConfigDeviceID));
-    IOMemoryMap *mmioMap = pciDev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
-    if (!mmioMap)
-        return false;
-    const uint64_t mmioLen = mmioMap->getLength();
-    const volatile uint32_t *mmioRegs = reinterpret_cast<const volatile uint32_t *>(mmioMap->getVirtualAddress());
-    uint64_t fbMcBase = 0ull;
-    if (OSDictionary *matchDict = IOService::serviceMatching("PhxBringup")) {
-        if (IOService *bringupSvc = IOService::copyMatchingService(matchDict)) {
-            if (OSObject *baseProp = bringupSvc->copyProperty("phx-fb-mc-base")) {
-                if (OSNumber *baseNum = OSDynamicCast(OSNumber, baseProp))
-                    fbMcBase = baseNum->unsigned64BitValue();
-                baseProp->release();
-            }
-            bringupSvc->release();
-        }
-        matchDict->release();
-    }
-    if (!fbMcBase && chip && (static_cast<uint64_t>(chip->mmhub_fb_location_base) + 1ull) * 4ull <= mmioLen) {
-        const uint32_t fbBaseReg = mmioRegs[chip->mmhub_fb_location_base] & 0x00FFFFFFu;
-        fbMcBase = static_cast<uint64_t>(fbBaseReg) << 24;
-    }
-    const uint32_t regSurfLo = RDNA3_DCN_SEG2 + 0x60au;
-    const uint32_t regSurfHi = RDNA3_DCN_SEG2 + 0x60bu;
-    const uint32_t regInUseLo = RDNA3_DCN_SEG2 + 0x624u;
-    const uint32_t regInUseHi = RDNA3_DCN_SEG2 + 0x625u;
-    uint64_t surfMc = 0ull;
-    if ((static_cast<uint64_t>(regSurfHi) + 1ull) * 4ull <= mmioLen) {
-        const uint32_t loWord = mmioRegs[regSurfLo];
-        const uint32_t hiWord = mmioRegs[regSurfHi];
-        surfMc = (static_cast<uint64_t>(hiWord & 0xFFFFu) << 32) | loWord;
-    }
-    if (!surfMc && (static_cast<uint64_t>(regInUseHi) + 1ull) * 4ull <= mmioLen) {
-        const uint32_t loWord = mmioRegs[regInUseLo];
-        const uint32_t hiWord = mmioRegs[regInUseHi];
-        surfMc = (static_cast<uint64_t>(hiWord & 0xFFFFu) << 32) | loWord;
-    }
-    mmioMap->release();
-    if (!fbMcBase || surfMc < fbMcBase)
-        return false;
-    *offsetOut = (surfMc - fbMcBase) & ~static_cast<uint64_t>(PAGE_MASK);
-    return true;
+    return armed && !stuck;
 }
 
 bool PhxAMDFB::start(IOService *provider)
 {
     char arg[8];
-    if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg) || PE_parse_boot_argn("-strixfboff", arg, sizeof arg)) {
-        PFBLOG("-phxfboff/-strixfboff: leaving the firmware framebuffer");
-        return false;
-    }
-    consumeOptionalBootArming();
+    if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) { PFBLOG("-phxfboff: leaving the firmware framebuffer"); return false; }
+    if (!takeBootArming()) { PFBLOG("NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot"); return false; }
     fPCI = OSDynamicCast(IOPCIDevice, provider);
     if (!fPCI) return false;
     if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
@@ -954,20 +851,22 @@ bool PhxAMDFB::start(IOService *provider)
     uint64_t base = v.v_baseAddr;
     if (base >= 0xFFFF800000000000ull) {
         const volatile uint32_t *con = (const volatile uint32_t *)(uintptr_t)base;
-        const uint64_t frameBytes = static_cast<uint64_t>(fRowBytes) * fHeight;
+        const uint32_t probeWords = 64u * 1024u / 4u;
         uint64_t found = 0;
-        uint64_t dcnBarOff = 0ull;
-        if (probeDcnGopOffset(fPCI, &dcnBarOff)) {
-            for (uint32_t barIdx = 0u; barIdx < fPCI->getDeviceMemoryCount() && !found; barIdx++) {
-                IODeviceMemory *barMem = fPCI->getDeviceMemoryWithIndex(barIdx);
-                if (verifyConsoleBarCandidate(barMem, barIdx, dcnBarOff, con, frameBytes))
-                    found = barMem->getPhysicalAddress() + dcnBarOff;
-            }
-        }
-        for (uint32_t barIdx = 0u; barIdx < fPCI->getDeviceMemoryCount() && !found; barIdx++) {
-            IODeviceMemory *barMem = fPCI->getDeviceMemoryWithIndex(barIdx);
-            if (verifyConsoleBarCandidate(barMem, barIdx, 0ull, con, frameBytes))
-                found = barMem->getPhysicalAddress();
+        for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount() && !found; i++) {
+            IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
+            if (!dm || dm->getLength() < (IOByteCount)fRowBytes * fHeight) continue;
+            IODeviceMemory *sub = IODeviceMemory::withSubRange(dm, 0, 64u * 1024u);
+            IOMemoryMap *m = sub ? sub->map(kIOMapInhibitCache) : nullptr;
+            OSSafeReleaseNULL(sub);
+            if (!m) continue;
+            const volatile uint32_t *bar = (const volatile uint32_t *)m->getVirtualAddress();
+            uint32_t same = 0, nz = 0;
+            for (uint32_t w = 0; w < probeWords; w++) { const uint32_t a = con[w], b = bar[w]; same += a == b; nz += a != 0; }
+            PFBLOG("BAR index %u at 0x%llx: %u of %u words match the console (%u non-zero)", i,
+                   (unsigned long long)dm->getPhysicalAddress(), same, probeWords, nz);
+            if (same == probeWords && nz) found = dm->getPhysicalAddress();
+            m->release();
         }
         if (!found) { PFBLOG("the console surface is in none of the GPU's BARs: leaving the firmware framebuffer"); return false; }
         base = found;

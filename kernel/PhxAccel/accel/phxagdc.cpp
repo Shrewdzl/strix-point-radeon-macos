@@ -6,7 +6,6 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
-#include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <kern/thread_call.h>
@@ -14,6 +13,7 @@
 #include <libkern/OSAtomic.h>
 #include "AppleGraphicsDeviceControl_re.h"
 #include "nvrm-agdc-k5.h"
+#include "phxagdc_lut.h"
 
 #define AGLOG(fmt, ...) IOLog("PhxAGDC: " fmt "\n", ##__VA_ARGS__)
 
@@ -41,6 +41,102 @@ static IOService *gFBs[2] = { nullptr, nullptr };
 static unsigned gFBCount = 0;
 static SInt64 gCmds = 0, gRefused = 0, gFbReplies = 0, gK5 = 0;
 static int gLastRefused = 0, gLogged = 0;
+static int gLutGate = 0;
+static int gLutHeads = 1;
+static int gLutTrace = 0;
+static SInt64 gLutCapCsc = 0;
+static SInt64 gLutCapGamma = 0;
+static SInt64 gLutCapLin = 0;
+static SInt64 gLutTxnTotal = 0;
+static SInt64 gLutTxnColor = 0;
+static SInt64 gLutTxnEmptyColor = 0;
+static SInt64 gLutCntPlaneGamma = 0;
+static SInt64 gLutCntPreGamma = 0;
+static SInt64 gLutCntMatrix = 0;
+static SInt64 gLutCntPostGamma = 0;
+static SInt64 gLutCntPreLinVid = 0;
+static SInt64 gLutCntPostGammaVid = 0;
+static SInt64 gLutPostGammaIdent = 0;
+static SInt64 gLutPostGammaNonIdent = 0;
+static uint64_t gLutDirtyOr = 0;
+static IOSimpleLock *gLutSnapLock = nullptr;
+static uint32_t gLutSnapValid = 0;
+static PhxAgdcTxnColorSnapshot gLutLastSnap;
+
+static unsigned phxAgdcEffectiveLutMask()
+{
+    if (gLutGate <= 0) return 0u;
+    if (gLutGate == 1) return PHXAGDC_LUT_MASK_ALL;
+    return (unsigned)gLutGate & PHXAGDC_LUT_MASK_ALL;
+}
+
+static void phxAgdcInitLutGateFromBootArgs()
+{
+    char disableBuf[8];
+    if (PE_parse_boot_argn("-phxnohwlut", disableBuf, sizeof disableBuf)) {
+        gLutGate = 0;
+        gLutTrace = 0;
+        return;
+    }
+    uint32_t bootLutVal = 0u;
+    if (PE_parse_boot_argn("phxagdc_lut", &bootLutVal, sizeof bootLutVal)) {
+        gLutGate = (int)(bootLutVal & 0x7u);
+        gLutTrace = (gLutGate != 0) ? 1 : 0;
+    }
+    uint32_t bootHeadMask = 0u;
+    if (PE_parse_boot_argn("phxagdc_lut_heads", &bootHeadMask, sizeof bootHeadMask)) {
+        gLutHeads = (int)(bootHeadMask & 0x3u);
+    }
+}
+
+int phxAgdcLutTraceEnabled(void)
+{
+    return (gLutTrace != 0) || (gLutGate != 0);
+}
+
+int phxAgdcLutActive(void)
+{
+    return phxAgdcEffectiveLutMask() != 0u ? 1 : 0;
+}
+
+void phxAgdcRecordTxnTotals(uint32_t headIndex, uint64_t dirtyBits, uint32_t hasSurface)
+{
+    (void)headIndex;
+    OSAddAtomic64(1, &gLutTxnTotal);
+    if (dirtyBits != 0ull) {
+        if (gLutSnapLock) {
+            IOSimpleLockLock(gLutSnapLock);
+            gLutDirtyOr |= dirtyBits;
+            IOSimpleLockUnlock(gLutSnapLock);
+        } else {
+            gLutDirtyOr |= dirtyBits;
+        }
+    }
+    if ((dirtyBits & PHXAGDC_DIRTY_COLOR_ALL) != 0ull) {
+        OSAddAtomic64(1, &gLutTxnColor);
+        if (!hasSurface) OSAddAtomic64(1, &gLutTxnEmptyColor);
+    }
+}
+
+void phxAgdcRecordColorSnapshot(const struct PhxAgdcTxnColorSnapshot *snapPtr)
+{
+    if (!snapPtr) return;
+    if (snapPtr->planeGamma.valid) OSAddAtomic64(1, &gLutCntPlaneGamma);
+    if (snapPtr->preGamma.valid) OSAddAtomic64(1, &gLutCntPreGamma);
+    if (snapPtr->matrix.valid) OSAddAtomic64(1, &gLutCntMatrix);
+    if (snapPtr->postGamma.valid) {
+        OSAddAtomic64(1, &gLutCntPostGamma);
+        if (snapPtr->postGamma.isIdentity) OSAddAtomic64(1, &gLutPostGammaIdent);
+        else OSAddAtomic64(1, &gLutPostGammaNonIdent);
+    }
+    if (snapPtr->preLinVid.valid) OSAddAtomic64(1, &gLutCntPreLinVid);
+    if (snapPtr->postGammaVid.valid) OSAddAtomic64(1, &gLutCntPostGammaVid);
+    if (!gLutSnapLock) return;
+    IOSimpleLockLock(gLutSnapLock);
+    gLutLastSnap = *snapPtr;
+    gLutSnapValid = 1u;
+    IOSimpleLockUnlock(gLutSnapLock);
+}
 
 // The header sizes the base as 0x110 (15.7.9); the padding keeps a larger Tahoe base inside this object, and
 // create() refuses when the running base says it is larger still.
@@ -123,9 +219,9 @@ static void clampExternalCapTiming(uint32_t timing[NVK5_TIMING_WORDS])
 
 static void panelTimingForFB(IOService *fbSvc, unsigned head_idx, uint32_t timing[NVK5_TIMING_WORDS], bool *onlineOut)
 {
-    uint32_t width = 0u;
-    uint32_t height = 0u;
-    uint32_t refreshMhz = 0u;
+    uint32_t width = (head_idx == 0) ? 2560u : 3840u;
+    uint32_t height = (head_idx == 0) ? 1600u : 2160u;
+    uint32_t refreshMhz = 60000u;
     uint32_t hTotalProp = 0u;
     uint32_t vTotalProp = 0u;
     uint32_t hSyncOff = 0u;
@@ -135,47 +231,26 @@ static void panelTimingForFB(IOService *fbSvc, unsigned head_idx, uint32_t timin
     uint32_t hSyncPos = 1u;
     uint32_t vSyncPos = (head_idx == 0) ? 0u : 1u;
     bool isOnline = (head_idx == 0);
-    IOService *ownedFbSvc = nullptr;
-    IOService *queryFb = fbSvc;
-    if (!queryFb && head_idx == 0u) {
-        if (OSDictionary *matchDict = IOService::serviceMatching("PhxAMDFB")) {
-            ownedFbSvc = IOService::copyMatchingService(matchDict);
-            queryFb = ownedFbSvc;
-            matchDict->release();
-        }
-    }
-    if (queryFb) {
+    if (fbSvc) {
         const char *propKeys[5] = { "PhxFBWidth", "PhxFBHeight", "PhxFBRefreshMilliHz", "PhxFBHTotal", "PhxFBVTotal" };
         uint32_t *propDst[5] = { &width, &height, &refreshMhz, &hTotalProp, &vTotalProp };
         for (unsigned prop_idx = 0; prop_idx < 5; prop_idx++) {
-            readAgdcPropU32(queryFb, propKeys[prop_idx], propDst[prop_idx]);
+            readAgdcPropU32(fbSvc, propKeys[prop_idx], propDst[prop_idx]);
         }
-        readAgdcPropU32(queryFb, "PhxFBHSyncOff", &hSyncOff);
-        readAgdcPropU32(queryFb, "PhxFBHSyncWidth", &hSyncWidth);
-        readAgdcPropU32(queryFb, "PhxFBVSyncOff", &vSyncOff);
-        readAgdcPropU32(queryFb, "PhxFBVSyncWidth", &vSyncWidth);
-        readAgdcPropU32(queryFb, "PhxFBHSyncPos", &hSyncPos);
-        readAgdcPropU32(queryFb, "PhxFBVSyncPos", &vSyncPos);
+        readAgdcPropU32(fbSvc, "PhxFBHSyncOff", &hSyncOff);
+        readAgdcPropU32(fbSvc, "PhxFBHSyncWidth", &hSyncWidth);
+        readAgdcPropU32(fbSvc, "PhxFBVSyncOff", &vSyncOff);
+        readAgdcPropU32(fbSvc, "PhxFBVSyncWidth", &vSyncWidth);
+        readAgdcPropU32(fbSvc, "PhxFBHSyncPos", &hSyncPos);
+        readAgdcPropU32(fbSvc, "PhxFBVSyncPos", &vSyncPos);
         uint32_t onlineVal = 0u;
-        if (readAgdcPropU32(queryFb, "PhxFBOnline", &onlineVal)) {
+        if (readAgdcPropU32(fbSvc, "PhxFBOnline", &onlineVal)) {
             isOnline = (onlineVal != 0u);
         }
     }
-    OSSafeReleaseNULL(ownedFbSvc);
-    if (head_idx == 0u && (!width || !height)) {
-        PE_Video consoleVid;
-        bzero(&consoleVid, sizeof(consoleVid));
-        IOPlatformExpert *platform = IOService::getPlatform();
-        if (platform && platform->getConsoleInfo(&consoleVid) == kIOReturnSuccess &&
-            consoleVid.v_width >= 640u && consoleVid.v_width <= 16384u &&
-            consoleVid.v_height >= 480u && consoleVid.v_height <= 16384u) {
-            if (!width) width = static_cast<uint32_t>(consoleVid.v_width);
-            if (!height) height = static_cast<uint32_t>(consoleVid.v_height);
-        }
-    }
     if (onlineOut) *onlineOut = isOnline;
-    if (!width) width = (head_idx == 0) ? 1920u : 3840u;
-    if (!height) height = (head_idx == 0) ? 1080u : 2160u;
+    if (!width) width = (head_idx == 0) ? 2560u : 3840u;
+    if (!height) height = (head_idx == 0) ? 1600u : 2160u;
     if (!refreshMhz) refreshMhz = 60000u;
     const bool useVic97 = (head_idx == 1 && width == 3840u && height == 2160u && (!hSyncOff || !hSyncWidth));
     if (!hSyncOff || !hSyncWidth) {
@@ -274,9 +349,28 @@ IOReturn PhxDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
         }
         int why = 0;
         int32_t idxOut = -1;
-        const int res = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, heads, headCount, &why, &idxOut);
+        uint32_t capType = 0u;
+        const unsigned lutMask = phxAgdcEffectiveLutMask();
+        const unsigned lutHeadMask = (gLutHeads > 0) ? (unsigned)gLutHeads : 0u;
+        const int res = nvk5_answer_heads_ex(cmd, in, inSize, out, outSize ? *outSize : 0, heads, headCount,
+                                             lutMask, lutHeadMask, &why, &idxOut, &capType);
         if (res == NVK5_R_LINK || res == NVK5_R_CAPS) {
-            if (OSAddAtomic64(1, &gK5) < 12) AGLOG("command %#x head %d answered (%s)", cmd, idxOut, res == NVK5_R_LINK ? "link config" : "plane scaler");
+            const char *capLabel = "link config";
+            if (res == NVK5_R_CAPS) {
+                if (capType == NVK5_CAP_CSC) {
+                    OSAddAtomic64(1, &gLutCapCsc);
+                    capLabel = "csc";
+                } else if (capType == NVK5_CAP_GAMMA) {
+                    OSAddAtomic64(1, &gLutCapGamma);
+                    capLabel = "gamma";
+                } else if (capType == NVK5_CAP_LINEARIZATION) {
+                    OSAddAtomic64(1, &gLutCapLin);
+                    capLabel = "linearization";
+                } else {
+                    capLabel = "plane scaler";
+                }
+            }
+            if (OSAddAtomic64(1, &gK5) < 24) AGLOG("command %#x head %d answered (%s)", cmd, idxOut, capLabel);
             return kIOReturnSuccess;
         }
         if (gLogged < 40) { gLogged++; AGLOG("command %#x head %d not answered (result %d, why %#x)", cmd, idxOut, res, why); }
@@ -368,6 +462,129 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxagdc_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gRe
 SYSCTL_QUAD(_debug, OID_AUTO, phxagdc_k5, CTLFLAG_RD | CTLFLAG_LOCKED, &gK5, "link-config and plane-capability queries answered");
 SYSCTL_INT(_debug, OID_AUTO, phxagdc_last_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gLastRefused, 0, "last AGDC command refused");
 
+static int phxagdc_lut_sysctl SYSCTL_HANDLER_ARGS
+{
+    int curVal = gLutGate;
+    int errCode = sysctl_handle_int(oidp, &curVal, 0, req);
+    if (errCode || !req->newptr) return errCode;
+    if (curVal < 0 || curVal > 7) return EINVAL;
+    gLutGate = curVal;
+    if (curVal != 0) gLutTrace = 1;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxagdc_lut, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, phxagdc_lut_sysctl, "I",
+            "AGDC 0x711 color capability gate: 0=off 1=all(csc+gamma+lin) 2..7=bitmask");
+SYSCTL_INT(_debug, OID_AUTO, phxagdc_lut_heads, CTLFLAG_RW | CTLFLAG_LOCKED, &gLutHeads, 0,
+           "head bitmask for AGDC color capability gate (1=head0, 3=head0+head1)");
+SYSCTL_INT(_debug, OID_AUTO, phxagdc_lut_trace, CTLFLAG_RW | CTLFLAG_LOCKED, &gLutTrace, 0,
+           "trace performTransaction color dirty bits and LUT snapshots (0/1)");
+
+static int phxagdc_lut_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+    uint64_t dirtyOrCopy = 0ull;
+    if (gLutSnapLock) {
+        IOSimpleLockLock(gLutSnapLock);
+        dirtyOrCopy = gLutDirtyOr;
+        IOSimpleLockUnlock(gLutSnapLock);
+    } else {
+        dirtyOrCopy = gLutDirtyOr;
+    }
+    char outText[384];
+    snprintf(outText, sizeof outText,
+             "gate=%d mask=0x%x heads=0x%x trace=%d cap_csc=%lld cap_gamma=%lld cap_lin=%lld "
+             "txn_total=%lld txn_color=%lld txn_empty_color=%lld dirty_or=0x%llx "
+             "plane_g=%lld pre_g=%lld matrix=%lld post_g=%lld pre_lin_vid=%lld post_g_vid=%lld "
+             "post_g_ident=%lld post_g_nonident=%lld",
+             gLutGate, phxAgdcEffectiveLutMask(), gLutHeads, phxAgdcLutTraceEnabled(),
+             (long long)gLutCapCsc, (long long)gLutCapGamma, (long long)gLutCapLin,
+             (long long)gLutTxnTotal, (long long)gLutTxnColor, (long long)gLutTxnEmptyColor,
+             (unsigned long long)dirtyOrCopy,
+             (long long)gLutCntPlaneGamma, (long long)gLutCntPreGamma, (long long)gLutCntMatrix,
+             (long long)gLutCntPostGamma, (long long)gLutCntPreLinVid, (long long)gLutCntPostGammaVid,
+             (long long)gLutPostGammaIdent, (long long)gLutPostGammaNonIdent);
+    return sysctl_handle_string(oidp, outText, sizeof outText, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxagdc_lut_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            phxagdc_lut_stats_sysctl, "A", "Stage 1 AGDC color capability and transaction statistics");
+
+static int phxagdc_lut_dump_sysctl SYSCTL_HANDLER_ARGS
+{
+    PhxAgdcTxnColorSnapshot snapCopy;
+    uint32_t validCopy = 0u;
+    bzero(&snapCopy, sizeof snapCopy);
+    if (gLutSnapLock) {
+        IOSimpleLockLock(gLutSnapLock);
+        validCopy = gLutSnapValid;
+        if (validCopy) snapCopy = gLutLastSnap;
+        IOSimpleLockUnlock(gLutSnapLock);
+    }
+    char outText[1024];
+    if (!validCopy) {
+        strlcpy(outText, "empty", sizeof outText);
+        return sysctl_handle_string(oidp, outText, sizeof outText, req);
+    }
+    int usedLen = snprintf(outText, sizeof outText,
+                           "head=%u tid=%u opt=0x%x surf=%u dirty=0x%llx",
+                           snapCopy.headIndex, snapCopy.txnId, snapCopy.txnOptions, snapCopy.hasSurface,
+                           (unsigned long long)snapCopy.dirtyBits);
+    if (snapCopy.postGamma.valid && usedLen > 0 && (size_t)usedLen < sizeof outText) {
+        const PhxGammaSummary *pgPtr = &snapCopy.postGamma;
+        usedLen += snprintf(outText + usedLen, sizeof outText - (size_t)usedLen,
+                            " | postG(n=%u min=%d/0x%08x max=%d/0x%08x id=%u diff=%d fnv=0x%08x "
+                            "r=[%d,%d,%d,%d,%d] g=[%d,%d,%d,%d,%d] b=[%d,%d,%d,%d,%d])",
+                            pgPtr->entryCount, pgPtr->minQ16, pgPtr->minBits, pgPtr->maxQ16, pgPtr->maxBits,
+                            pgPtr->isIdentity, pgPtr->maxDiffQ16, pgPtr->fnvHash,
+                            pgPtr->sampleRedQ16[0], pgPtr->sampleRedQ16[1], pgPtr->sampleRedQ16[2],
+                            pgPtr->sampleRedQ16[3], pgPtr->sampleRedQ16[4],
+                            pgPtr->sampleGreenQ16[0], pgPtr->sampleGreenQ16[1], pgPtr->sampleGreenQ16[2],
+                            pgPtr->sampleGreenQ16[3], pgPtr->sampleGreenQ16[4],
+                            pgPtr->sampleBlueQ16[0], pgPtr->sampleBlueQ16[1], pgPtr->sampleBlueQ16[2],
+                            pgPtr->sampleBlueQ16[3], pgPtr->sampleBlueQ16[4]);
+    }
+    if (snapCopy.preGamma.valid && usedLen > 0 && (size_t)usedLen < sizeof outText) {
+        const PhxGammaSummary *prePtr = &snapCopy.preGamma;
+        usedLen += snprintf(outText + usedLen, sizeof outText - (size_t)usedLen,
+                            " | preG(n=%u id=%u diff=%d fnv=0x%08x)",
+                            prePtr->entryCount, prePtr->isIdentity, prePtr->maxDiffQ16, prePtr->fnvHash);
+    }
+    if (snapCopy.planeGamma.valid && usedLen > 0 && (size_t)usedLen < sizeof outText) {
+        const PhxGammaSummary *plPtr = &snapCopy.planeGamma;
+        usedLen += snprintf(outText + usedLen, sizeof outText - (size_t)usedLen,
+                            " | planeG(n=%u id=%u diff=%d fnv=0x%08x)",
+                            plPtr->entryCount, plPtr->isIdentity, plPtr->maxDiffQ16, plPtr->fnvHash);
+    }
+    if (snapCopy.matrix.valid && usedLen > 0 && (size_t)usedLen < sizeof outText) {
+        const PhxMatrixSummary *matPtr = &snapCopy.matrix;
+        usedLen += snprintf(outText + usedLen, sizeof outText - (size_t)usedLen,
+                            " | mat(id=%u q16=[%d,%d,%d,%d;%d,%d,%d,%d;%d,%d,%d,%d])",
+                            matPtr->isIdentity,
+                            matPtr->cellsQ16[0], matPtr->cellsQ16[1], matPtr->cellsQ16[2], matPtr->cellsQ16[3],
+                            matPtr->cellsQ16[4], matPtr->cellsQ16[5], matPtr->cellsQ16[6], matPtr->cellsQ16[7],
+                            matPtr->cellsQ16[8], matPtr->cellsQ16[9], matPtr->cellsQ16[10], matPtr->cellsQ16[11]);
+    }
+    if (snapCopy.postGammaVid.valid && usedLen > 0 && (size_t)usedLen < sizeof outText) {
+        const PhxVidSummary *vidPtr = &snapCopy.postGammaVid;
+        usedLen += snprintf(outText + usedLen, sizeof outText - (size_t)usedLen,
+                            " | postGVID(pl=%u type=0x%llx fmt=0x%llx cfg=0x%llx sz=%llu min=%d max=%d fnv=0x%08x w0=0x%08x)",
+                            vidPtr->planeIndex, (unsigned long long)vidPtr->vidType,
+                            (unsigned long long)vidPtr->vidFormat, (unsigned long long)vidPtr->configId,
+                            (unsigned long long)vidPtr->dataBytes, vidPtr->minQ16, vidPtr->maxQ16,
+                            vidPtr->fnvHash, vidPtr->firstWords[0]);
+    }
+    if (snapCopy.preLinVid.valid && usedLen > 0 && (size_t)usedLen < sizeof outText) {
+        const PhxVidSummary *linPtr = &snapCopy.preLinVid;
+        usedLen += snprintf(outText + usedLen, sizeof outText - (size_t)usedLen,
+                            " | preLinVID(pl=%u type=0x%llx fmt=0x%llx cfg=0x%llx sz=%llu min=%d max=%d fnv=0x%08x w0=0x%08x)",
+                            linPtr->planeIndex, (unsigned long long)linPtr->vidType,
+                            (unsigned long long)linPtr->vidFormat, (unsigned long long)linPtr->configId,
+                            (unsigned long long)linPtr->dataBytes, linPtr->minQ16, linPtr->maxQ16,
+                            linPtr->fnvHash, linPtr->firstWords[0]);
+    }
+    return sysctl_handle_string(oidp, outText, sizeof outText, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxagdc_lut_dump, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            phxagdc_lut_dump_sysctl, "A", "Latest performTransaction color LUT/matrix/VID snapshot");
+
 // GPUWrangler records each framebuffer's accelerator (the IOAccelIndex IOAcceleratorFamily publishes when it is
 // probed) only when it probes the GPU after the PCI device goes quiet. At boot that is before NMXAccel exists, so
 // PhxFB stayed "no accelerator" and CoreDisplay composited it in software however the accelerator came up later
@@ -417,10 +634,17 @@ static bool gSysctls = false;
 void phxAgdcInstall()
 {
     if (gSysctls) return;
+    if (!gLutSnapLock) gLutSnapLock = IOSimpleLockAlloc();
+    phxAgdcInitLutGateFromBootArgs();
     sysctl_register_oid(&sysctl__debug_phxagdc); sysctl_register_oid(&sysctl__debug_phxagdc_cmds);
     sysctl_register_oid(&sysctl__debug_phxagdc_fb_replies); sysctl_register_oid(&sysctl__debug_phxagdc_refused);
     sysctl_register_oid(&sysctl__debug_phxagdc_last_refused); sysctl_register_oid(&sysctl__debug_phxagdc_k5);
     sysctl_register_oid(&sysctl__debug_phxfb_hold);
+    sysctl_register_oid(&sysctl__debug_phxagdc_lut);
+    sysctl_register_oid(&sysctl__debug_phxagdc_lut_heads);
+    sysctl_register_oid(&sysctl__debug_phxagdc_lut_trace);
+    sysctl_register_oid(&sysctl__debug_phxagdc_lut_stats);
+    sysctl_register_oid(&sysctl__debug_phxagdc_lut_dump);
     gSysctls = true;
 }
 
@@ -431,6 +655,11 @@ void phxAgdcRemove()
     sysctl_unregister_oid(&sysctl__debug_phxagdc_fb_replies); sysctl_unregister_oid(&sysctl__debug_phxagdc_refused);
     sysctl_unregister_oid(&sysctl__debug_phxagdc_last_refused); sysctl_unregister_oid(&sysctl__debug_phxagdc_k5);
     sysctl_unregister_oid(&sysctl__debug_phxfb_hold);
+    sysctl_unregister_oid(&sysctl__debug_phxagdc_lut);
+    sysctl_unregister_oid(&sysctl__debug_phxagdc_lut_heads);
+    sysctl_unregister_oid(&sysctl__debug_phxagdc_lut_trace);
+    sysctl_unregister_oid(&sysctl__debug_phxagdc_lut_stats);
+    sysctl_unregister_oid(&sysctl__debug_phxagdc_lut_dump);
     if (gHoldTimer) { thread_call_cancel(gHoldTimer); thread_call_free(gHoldTimer); gHoldTimer = nullptr; }
     holdSet(false, "stop");
     gHoldFB = nullptr;
@@ -441,4 +670,5 @@ void phxAgdcRemove()
         if (!gBusy) { thread_call_free(gCall); gCall = nullptr; }
     }
     if (gAgdc && !gBusy) { gWant = 0; agdcWork(nullptr, nullptr); }
+    if (gLutSnapLock) { IOSimpleLockFree(gLutSnapLock); gLutSnapLock = nullptr; }
 }

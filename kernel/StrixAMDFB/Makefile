@@ -34,7 +34,7 @@ OBJS       := $(BUILD_DIR)/StrixAMDFB.o $(BUILD_DIR)/StrixAMDFBExt.o $(BUILD_DIR
 
 all: $(BIN)
 
-$(BUILD_DIR)/%.o: src/%.cpp include/StrixAMDFB.hpp include/PhxAMDFB_Layout.h include/StrixHdrToneMap.h include/StrixPqMath109.h include/StrixPqPipe109.h
+$(BUILD_DIR)/%.o: src/%.cpp include/StrixAMDFB.hpp include/PhxAMDFB_Layout.h include/StrixHdrToneMap.h include/StrixPqMath109.h include/StrixPqPipe109.h include/StrixPipeColor.h include/StrixPipeColorTables.h include/strix_pipe_color_abi.h
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

@@ -792,6 +792,72 @@ void nvmtl_bind_embedded_render(__unsafe_unretained NVMTLCommandBuffer *cb,
         nvmtl_bind_static_apply(cb, 1u, &g_static_empty_token);
     }
 }
+static BOOL nvmtl_embedded_fn_aliases_pass_col(__unsafe_unretained NVMTLFunction *fn,
+                                               const nvk_pass *pass,
+                                               NVMTLBuffer * __unsafe_unretained const *bufAt,
+                                               const NSUInteger *offAt)
+{
+    if (!fn || !pass) return NO;
+    if (!fn->_staticBindPtr) return NO;
+    NVMTLStaticBind * __unsafe_unretained staticBind = (__bridge __unsafe_unretained NVMTLStaticBind *)fn->_staticBindPtr;
+    NSArray<NVMTLEmbeddedPlan *> * __unsafe_unretained embedded = staticBind ? staticBind->_embedded : nil;
+    if (!embedded || !embedded.count) return NO;
+    for (NVMTLEmbeddedPlan *plan in embedded) {
+        if (plan->wantSampler) continue;
+        if (plan->storage) return YES;
+        const NSUInteger ownerIndex = plan->ownerIndex;
+        const NSUInteger fieldOffset = plan->fieldOffset;
+        NVMTLBuffer * __unsafe_unretained owner = (bufAt && ownerIndex < NVMTL_NBUFAT) ? bufAt[ownerIndex] : nil;
+        if (!owner) return YES;
+        const NSUInteger base = offAt ? offAt[ownerIndex] : 0;
+        const size_t mapSize = owner->_b.size;
+        const uint8_t *ownerCpu = (const uint8_t *)(nvmtl_embedded_managed_on() ? nvmtl_buf_cpu(owner) : owner->_b.map);
+        if (!ownerCpu || base > mapSize || fieldOffset > mapSize - base || sizeof(uint64_t) > mapSize - base - fieldOffset) {
+            return YES;
+        }
+        uint64_t handle = 0;
+        memcpy(&handle, ownerCpu + base + fieldOffset, sizeof handle);
+        if (!handle) continue;
+        if ((handle & NVMTL_RESID_SAMPLER) != 0) continue;
+        id resource = nvmtl_resid_lookup(handle);
+        if (!resource) return YES;
+        NVMTLTexture * __unsafe_unretained texObj = (NVMTLTexture *)resource;
+        nvk_image *texImg = [texObj nvi];
+        if (!texImg || !texImg->img) continue;
+        for (uint32_t colIdx = 0u; colIdx < NVMTL_NCOL; colIdx++) {
+            const nvk_image *colImg = pass->col[colIdx];
+            if (colImg && (colImg == texImg || colImg->img == texImg->img)) return YES;
+        }
+    }
+    return NO;
+}
+BOOL nvmtl_embedded_aliases_pass_col(__unsafe_unretained NVMTLRenderPipelineState *pipeState,
+                                     const nvk_pass *pass,
+                                     NVMTLBuffer * __unsafe_unretained const *vbufAt,
+                                     const NSUInteger *vbufOff,
+                                     NVMTLBuffer * __unsafe_unretained const *fbufAt,
+                                     const NSUInteger *fbufOff)
+{
+    if (!pipeState || !pass) return NO;
+    if (__builtin_expect(!__atomic_load_n(&pipeState->_embFlatReady, __ATOMIC_ACQUIRE), 0)) {
+        nvmtl_pso_emb_prepare(pipeState);
+    }
+    const uint8_t stageFlags = pipeState->_embStageFlags;
+    if (__builtin_expect((stageFlags & (NVMTL_EMB_FLAG_VERT_EMBED | NVMTL_EMB_FLAG_FRAG_EMBED)) == 0u, 1)) {
+        return NO;
+    }
+    if (stageFlags & NVMTL_EMB_FLAG_VERT_EMBED) {
+        NVMTLFunction * __unsafe_unretained vertFn = pipeState->_vfn;
+        if (!vertFn && pipeState->_descriptor) vertFn = (NVMTLFunction *)pipeState->_descriptor.vertexFunction;
+        if (nvmtl_embedded_fn_aliases_pass_col(vertFn, pass, vbufAt, vbufOff)) return YES;
+    }
+    if (stageFlags & NVMTL_EMB_FLAG_FRAG_EMBED) {
+        NVMTLFunction * __unsafe_unretained fragFn = pipeState->_ffn;
+        if (!fragFn && pipeState->_descriptor) fragFn = (NVMTLFunction *)pipeState->_descriptor.fragmentFunction;
+        if (nvmtl_embedded_fn_aliases_pass_col(fragFn, pass, fbufAt, fbufOff)) return YES;
+    }
+    return NO;
+}
 void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
     if (!cb || !fn || set > 1u) return;

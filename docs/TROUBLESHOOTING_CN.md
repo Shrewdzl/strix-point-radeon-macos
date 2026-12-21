@@ -21,6 +21,11 @@
 | `/Users/Shared/gpu/phxhdmi-off`（或 boot-arg `-strixnoext`） | 完全关闭外接 HDMI |
 | `/Users/Shared/gpu/phxgcg-off` | 关闭 GPU 时钟门控 |
 | `/Users/Shared/gpu/phxboot-slow`、`/Users/Shared/gpu/phxwake-slow` | 使用较慢但更保守的初始化流程 |
+| `/Users/Shared/gpu/phx-no-lut` | 关闭硬件 LUT 协商（`debug.phxagdc_lut=0`），退回旧 WindowServer 色彩路径 |
+| `/Users/Shared/gpu/phx-no-direct` | 关闭零 SDMA 3 槽直写翻页（`debug.phxscanout_direct=0`），退回异步 SDMA 拷贝 |
+| `/Users/Shared/gpu/phxboot-no-q3` | 关闭副 GFX 高优先级队列（`q3`），保持单队列 `q1` 模式 |
+| `/Users/Shared/gpu/nvmtl-no-p0-snap`、`/Users/Shared/gpu/nvmtl-no-p3k`、`/Users/Shared/gpu/nvmtl-no-p3k-piggyback` | 热关 `NVMTLDriver` 渲染快照、内联 `ext_gen` 或原生 RADV Submit 搭车提交 |
+| `/Users/Shared/gpu/nvmtl-no-fused-diff`、`/Users/Shared/gpu/nvmtl-no-direct-dirty`、`/Users/Shared/gpu/nvmtl-no-passopt`、`/Users/Shared/gpu/nvmtl-no-pump` | 热关融合 GPU DCC-Diff、脏区追踪、Pass/Barrier 优化或唤醒泵优化 |
 | `sudo nvram -d phxfb-boot` | 下次开机让 WindowServer 使用固件帧缓冲 |
 
 ## 显示相关 boot-args
@@ -61,12 +66,19 @@ sysctl debug.phx_dvfs_status                 # 当前频率档位与电源配置
 |---|---|
 | `sudo sysctl debug.phx_dvfs_auto=0` | 关闭自适应频率档位（只保留简单提频） |
 | `sudo sysctl debug.phx_wb_fence=0` | 改用旧的基于显存的 GPU fence，而非低开销 fence |
+| `sudo sysctl debug.phx_bg_pace_v2=0` | 秒级关闭 VBL 协同后台突发节流 |
+| `sudo sysctl debug.phxscanout_direct=0` | 实时退回异步 SDMA 翻页模式 |
+| `sudo sysctl debug.strix_pipecolor=0` | 让 `StrixAMDFB` 忽略 `PhxAccel` 下发的硬件管线色彩更新 |
 
-可选的进程级 Metal 调试环境变量：
+可选的进程级 Metal 与 RADV 调试环境变量：
 
 | 环境变量 | 作用 |
 |---|---|
 | `NVMTL_COMPUTE_WRITE_ALL=1` | 强制将所有计算着色器缓冲绑定标记为可写（排错回退） |
 | `NVMTL_COMPUTE_WAVE_SIZE=32` | 按需启用 Wave32 计算子组大小（自动附加 `RADV_PERFTEST=cswave32`） |
+| `NVMTL_SCANOUT_DIRECT=0` | 对单个进程关闭直写扫描输出（例如独立视频解码测试） |
+| `RADV_NO_PREFETCH_DEDUP=1` | 关闭 RADV 单命令缓冲着色器 L2 预取去重 |
+| `RADV_NO_STATE_DEDUP=1` | 关闭 RADV 动态渲染、着色器、裁剪与混合状态去重 |
+| `RADV_NO_DCC64_CLEAR=1` | 关闭 RADV `64×64` 小表面 DCC 阈值与精简清除恢复 |
 
 提交问题时请附上日志、`ioreg` 输出、你的 `boot-args` 以及复现步骤。

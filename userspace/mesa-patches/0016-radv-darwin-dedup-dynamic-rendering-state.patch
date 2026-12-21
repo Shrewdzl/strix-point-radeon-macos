@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: StrixArc Contributors <contributors@strixarc.local>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] radv/darwin: deduplicate dynamic rendering, shader, scissor
+ and blend state
+
+Avoid redundant PM4 register writes across consecutive dynamic rendering
+passes in a command buffer when shaders, attachment signatures, window
+and screen scissors, or CB blend control registers are unchanged.
+
+Can be disabled at runtime with RADV_NO_STATE_DEDUP=1.
+---
+ src/amd/vulkan/radv_cmd_buffer.c | 218 +++++++++++++++++++++++++++----
+ src/amd/vulkan/radv_cmd_buffer.h |  26 ++++
+ src/amd/vulkan/radv_device.h     |  12 +-
+ 3 files changed, 233 insertions(+), 23 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 47e73a5..4179bf3 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -4324,36 +4324,68 @@ radv_emit_graphics_shaders(struct radv_cmd_buffer *cmd_buffer)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+-
+-   radv_foreach_stage (s, cmd_buffer->state.active_stages & RADV_GRAPHICS_STAGE_BITS) {
++   const VkShaderStageFlags cur_active_stages = cmd_buffer->state.active_stages & RADV_GRAPHICS_STAGE_BITS;
++   const bool dedup_shaders =
++      radv_darwin_opt_state_dedup_enabled() &&
++      (!cmd_buffer->state.graphics_pipeline || !cmd_buffer->state.graphics_pipeline->sqtt_shaders_reloc) &&
++      cmd_buffer->state.emitted_active_stages == cur_active_stages;
++   const bool last_vgt_same =
++      dedup_shaders && cmd_buffer->state.last_vgt_shader == cmd_buffer->state.emitted_last_vgt_shader;
++
++   radv_foreach_stage (s, cur_active_stages) {
++      struct radv_shader *cur_shader = cmd_buffer->state.shaders[s];
+       switch (s) {
+       case MESA_SHADER_VERTEX:
++         if (dedup_shaders && cur_shader && cur_shader == cmd_buffer->state.emitted_shaders[s] &&
++             !cur_shader->info.merged_shader_compiled_separately && !cur_shader->info.vs.has_prolog)
++            break;
+          radv_emit_vertex_shader(cmd_buffer);
++         cmd_buffer->state.emitted_shaders[s] = cur_shader;
+          break;
+       case MESA_SHADER_TESS_CTRL:
+          radv_emit_tess_ctrl_shader(cmd_buffer);
++         cmd_buffer->state.emitted_shaders[s] = cur_shader;
+          break;
+       case MESA_SHADER_TESS_EVAL:
+          radv_emit_tess_eval_shader(cmd_buffer);
++         cmd_buffer->state.emitted_shaders[s] = cur_shader;
+          break;
+       case MESA_SHADER_GEOMETRY:
+          radv_emit_geometry_shader(cmd_buffer);
++         cmd_buffer->state.emitted_shaders[s] = cur_shader;
+          break;
+       case MESA_SHADER_FRAGMENT:
++         if (dedup_shaders && cur_shader && cur_shader == cmd_buffer->state.emitted_shaders[s]) {
++            if (!last_vgt_same)
++               radv_emit_ps_inputs(cmd_buffer);
++            break;
++         }
+          radv_emit_fragment_shader(cmd_buffer);
+          radv_emit_ps_inputs(cmd_buffer);
++         cmd_buffer->state.emitted_shaders[s] = cur_shader;
+          break;
+       case MESA_SHADER_MESH:
+          radv_emit_mesh_shader(cmd_buffer);
++         cmd_buffer->state.emitted_shaders[s] = cur_shader;
+          break;
+       case MESA_SHADER_TASK:
+          radv_emit_compute_shader(pdev, cmd_buffer->gang.cs, cmd_buffer->state.shaders[MESA_SHADER_TASK], false);
++         cmd_buffer->state.emitted_shaders[s] = cur_shader;
+          break;
+       default:
+          UNREACHABLE("invalid bind stage");
+       }
+    }
+ 
++   if (cmd_buffer->state.graphics_pipeline && cmd_buffer->state.graphics_pipeline->sqtt_shaders_reloc) {
++      memset(cmd_buffer->state.emitted_shaders, 0, sizeof(cmd_buffer->state.emitted_shaders));
++      cmd_buffer->state.emitted_active_stages = 0;
++      cmd_buffer->state.emitted_last_vgt_shader = NULL;
++   } else {
++      cmd_buffer->state.emitted_active_stages = cur_active_stages;
++      cmd_buffer->state.emitted_last_vgt_shader = cmd_buffer->state.last_vgt_shader;
++   }
++
+    if (pdev->info.gfx_level >= GFX12) {
+       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+       const struct radv_shader *last_vgt_shader = cmd_buffer->state.last_vgt_shader;
+@@ -11273,17 +11305,108 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+    render->gfx12_has_hiz = gfx12_has_hiz;
+    render->vrs_att = vrs_att;
+    render->vrs_texel_size = vrs_texel_size;
+-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_BINNING_STATE | RADV_CMD_DIRTY_DEPTH_BIAS_STATE |
+-                              RADV_CMD_DIRTY_DEPTH_STENCIL_STATE | RADV_CMD_DIRTY_CB_RENDER_STATE |
+-                              RADV_CMD_DIRTY_MSAA_STATE | RADV_CMD_DIRTY_PS_STATE | RADV_CMD_DIRTY_PS_EPILOG_SHADER |
+-                              RADV_CMD_DIRTY_DB_SHADER_CONTROL | RADV_CMD_DIRTY_VIEWPORT_STATE;
++   bool cur_clamp01 = false;
++   if (render->ds_att_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
++      if (!vk_format_has_float_depth(render->ds_att.format) ||
++          !device->vk.enabled_extensions.EXT_depth_range_unrestricted) {
++         cur_clamp01 = true;
++      }
++   }
++   uint8_t cur_color_valid_mask = 0;
++   VkFormat cur_color_formats[MAX_RTS] = {0};
++   uint32_t cur_cb_color_info[MAX_RTS] = {0};
++   uint32_t cur_cb_color_attrib[MAX_RTS] = {0};
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      if (render->color_att[i].iview)
++         cur_color_valid_mask |= (uint8_t)(1u << i);
++      cur_color_formats[i] = render->color_att[i].format;
++      cur_cb_color_info[i] = render->color_att[i].cb.ac.cb_color_info;
++      cur_cb_color_attrib[i] = render->color_att[i].cb.ac.cb_color_attrib;
++   }
++   const bool cur_has_ds_iview = render->ds_att.iview != NULL;
++   const bool cur_has_vrs_iview = render->vrs_att.iview != NULL;
++
++   if (!radv_darwin_opt_state_dedup_enabled() || !cmd_buffer->state.has_prev_render_sig ||
++       (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT)) {
++      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_BINNING_STATE | RADV_CMD_DIRTY_DEPTH_BIAS_STATE |
++                                 RADV_CMD_DIRTY_DEPTH_STENCIL_STATE | RADV_CMD_DIRTY_CB_RENDER_STATE |
++                                 RADV_CMD_DIRTY_MSAA_STATE | RADV_CMD_DIRTY_PS_STATE | RADV_CMD_DIRTY_PS_EPILOG_SHADER |
++                                 RADV_CMD_DIRTY_DB_SHADER_CONTROL | RADV_CMD_DIRTY_VIEWPORT_STATE;
+ 
+-   if (pdev->info.rbplus_allowed)
+-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_RBPLUS;
+-   if (pdev->info.gfx_level >= GFX10_3)
+-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_FSR_STATE;
+-   if (pdev->info.gfx_level >= GFX12)
+-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_GFX12_HIZ_WA_STATE | RADV_CMD_DIRTY_RAST_SAMPLES_STATE;
++      if (pdev->info.rbplus_allowed)
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_RBPLUS;
++      if (pdev->info.gfx_level >= GFX10_3)
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_FSR_STATE;
++      if (pdev->info.gfx_level >= GFX12)
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_GFX12_HIZ_WA_STATE | RADV_CMD_DIRTY_RAST_SAMPLES_STATE;
++   } else {
++      const struct radv_cmd_state *st = &cmd_buffer->state;
++      const bool color_changed =
++         render->color_att_count != st->prev_render_color_att_count ||
++         cur_color_valid_mask != st->prev_render_color_valid_mask ||
++         render->color_samples != st->prev_render_color_samples ||
++         memcmp(cur_color_formats, st->prev_render_color_formats, sizeof(cur_color_formats)) != 0 ||
++         memcmp(cur_cb_color_info, st->prev_render_cb_color_info, sizeof(cur_cb_color_info)) != 0 ||
++         memcmp(cur_cb_color_attrib, st->prev_render_cb_color_attrib, sizeof(cur_cb_color_attrib)) != 0;
++      const bool ds_changed =
++         render->ds_att_aspects != st->prev_render_ds_aspects ||
++         render->ds_att.format != st->prev_render_ds_format ||
++         cur_has_ds_iview != st->prev_render_has_ds_iview ||
++         render->ds_samples != st->prev_render_ds_samples;
++      const bool samples_changed =
++         render->max_samples != st->prev_render_max_samples ||
++         render->color_samples != st->prev_render_color_samples ||
++         render->ds_samples != st->prev_render_ds_samples ||
++         render->sample_locations.count != st->prev_render_sample_loc_count ||
++         render->sample_locations.count > 0;
++      const bool vrs_changed =
++         cur_has_vrs_iview != st->prev_render_has_vrs_iview ||
++         render->vrs_texel_size.width != st->prev_render_vrs_texel_size.width ||
++         render->vrs_texel_size.height != st->prev_render_vrs_texel_size.height ||
++         ds_changed;
++      const bool clamp_changed = cur_clamp01 != st->prev_render_viewport_clamp01;
++
++      if (color_changed || ds_changed || samples_changed) {
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_BINNING_STATE | RADV_CMD_DIRTY_PS_STATE |
++                                    RADV_CMD_DIRTY_PS_EPILOG_SHADER | RADV_CMD_DIRTY_DB_SHADER_CONTROL;
++      }
++      if (ds_changed)
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_DEPTH_BIAS_STATE | RADV_CMD_DIRTY_DEPTH_STENCIL_STATE;
++      if (color_changed) {
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_CB_RENDER_STATE;
++         if (pdev->info.rbplus_allowed)
++            cmd_buffer->state.dirty |= RADV_CMD_DIRTY_RBPLUS;
++      }
++      if (samples_changed)
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_MSAA_STATE;
++      if (clamp_changed)
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_VIEWPORT_STATE;
++      if (pdev->info.gfx_level >= GFX10_3 && (vrs_changed || samples_changed))
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_FSR_STATE;
++      if (pdev->info.gfx_level >= GFX12)
++         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_GFX12_HIZ_WA_STATE | RADV_CMD_DIRTY_RAST_SAMPLES_STATE;
++   }
++
++   if (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) {
++      cmd_buffer->state.has_prev_render_sig = false;
++   } else {
++      cmd_buffer->state.has_prev_render_sig = true;
++      cmd_buffer->state.prev_render_color_att_count = render->color_att_count;
++      cmd_buffer->state.prev_render_color_valid_mask = cur_color_valid_mask;
++      memcpy(cmd_buffer->state.prev_render_color_formats, cur_color_formats, sizeof(cur_color_formats));
++      memcpy(cmd_buffer->state.prev_render_cb_color_info, cur_cb_color_info, sizeof(cur_cb_color_info));
++      memcpy(cmd_buffer->state.prev_render_cb_color_attrib, cur_cb_color_attrib, sizeof(cur_cb_color_attrib));
++      cmd_buffer->state.prev_render_color_samples = render->color_samples;
++      cmd_buffer->state.prev_render_ds_samples = render->ds_samples;
++      cmd_buffer->state.prev_render_max_samples = render->max_samples;
++      cmd_buffer->state.prev_render_ds_aspects = render->ds_att_aspects;
++      cmd_buffer->state.prev_render_ds_format = render->ds_att.format;
++      cmd_buffer->state.prev_render_has_ds_iview = cur_has_ds_iview;
++      cmd_buffer->state.prev_render_has_vrs_iview = cur_has_vrs_iview;
++      cmd_buffer->state.prev_render_vrs_texel_size = render->vrs_texel_size;
++      cmd_buffer->state.prev_render_sample_loc_count = render->sample_locations.count;
++      cmd_buffer->state.prev_render_viewport_clamp01 = cur_clamp01;
++   }
+ 
+    radv_emit_fb_mip_change_flush(cmd_buffer);
+ 
+@@ -11314,11 +11437,24 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+                             S_028034_BR_X(screen_scissor.width) | S_028034_BR_Y(screen_scissor.height));
+       gfx11_end_packed_context_regs();
+    } else {
+-      radeon_set_context_reg_seq(R_028204_PA_SC_WINDOW_SCISSOR_TL, 2);
+-      radeon_emit(S_028204_TL_X(minx) | S_028204_TL_Y_GFX6(miny));
+-      radeon_emit(S_028208_BR_X(maxx) | S_028208_BR_Y(maxy));
+-      radeon_set_context_reg(R_028034_PA_SC_SCREEN_SCISSOR_BR,
+-                             S_028034_BR_X(screen_scissor.width) | S_028034_BR_Y(screen_scissor.height));
++      const uint32_t win_tl = S_028204_TL_X(minx) | S_028204_TL_Y_GFX6(miny);
++      const uint32_t win_br = S_028208_BR_X(maxx) | S_028208_BR_Y(maxy);
++      const uint32_t scr_br = S_028034_BR_X(screen_scissor.width) | S_028034_BR_Y(screen_scissor.height);
++      if (!radv_darwin_opt_state_dedup_enabled() || !cmd_buffer->state.has_emitted_window_scissor ||
++          cmd_buffer->state.emitted_window_scissor_tl != win_tl ||
++          cmd_buffer->state.emitted_window_scissor_br != win_br) {
++         radeon_set_context_reg_seq(R_028204_PA_SC_WINDOW_SCISSOR_TL, 2);
++         radeon_emit(win_tl);
++         radeon_emit(win_br);
++         cmd_buffer->state.emitted_window_scissor_tl = win_tl;
++         cmd_buffer->state.emitted_window_scissor_br = win_br;
++      }
++      if (!radv_darwin_opt_state_dedup_enabled() || !cmd_buffer->state.has_emitted_window_scissor ||
++          cmd_buffer->state.emitted_screen_scissor_br != scr_br) {
++         radeon_set_context_reg(R_028034_PA_SC_SCREEN_SCISSOR_BR, scr_br);
++         cmd_buffer->state.emitted_screen_scissor_br = scr_br;
++      }
++      cmd_buffer->state.has_emitted_window_scissor = true;
+ 
+       if (pdev->info.gfx_level >= GFX8 && pdev->info.gfx_level < GFX11) {
+          const bool disable_constant_encode = pdev->info.has_dcc_constant_encode;
+@@ -13537,11 +13673,49 @@ radv_emit_cb_render_state(struct radv_cmd_buffer *cmd_buffer)
+    }
+ 
+    radeon_begin(cmd_buffer->cs);
+-   radeon_opt_set_context_regn(R_028780_CB_BLEND0_CONTROL, cb_blend_control,
+-                               cmd_buffer->cs->tracked_regs.cb_blend_control, MAX_RTS);
+-   if (pdev->info.has_rbplus) {
+-      radeon_opt_set_context_regn(R_028760_SX_MRT0_BLEND_OPT, sx_mrt_blend_opt,
+-                                  cmd_buffer->cs->tracked_regs.sx_mrt_blend_opt, MAX_RTS);
++   if (radv_darwin_opt_state_dedup_enabled()) {
++      uint32_t first = MAX_RTS, last = 0;
++      for (uint32_t i = 0; i < MAX_RTS; i++) {
++         if (cb_blend_control[i] != cmd_buffer->cs->tracked_regs.cb_blend_control[i]) {
++            if (first == MAX_RTS)
++               first = i;
++            last = i;
++         }
++      }
++      if (first < MAX_RTS) {
++         const uint32_t cnt = last - first + 1u;
++         radeon_set_context_reg_seq(R_028780_CB_BLEND0_CONTROL + first * 4u, cnt);
++         radeon_emit_array(cb_blend_control + first, cnt);
++         memcpy(cmd_buffer->cs->tracked_regs.cb_blend_control + first, cb_blend_control + first,
++                sizeof(uint32_t) * cnt);
++         cmd_buffer->cs->b->context_roll = true;
++      }
++      if (pdev->info.has_rbplus) {
++         first = MAX_RTS;
++         last = 0;
++         for (uint32_t i = 0; i < MAX_RTS; i++) {
++            if (sx_mrt_blend_opt[i] != cmd_buffer->cs->tracked_regs.sx_mrt_blend_opt[i]) {
++               if (first == MAX_RTS)
++                  first = i;
++               last = i;
++            }
++         }
++         if (first < MAX_RTS) {
++            const uint32_t cnt = last - first + 1u;
++            radeon_set_context_reg_seq(R_028760_SX_MRT0_BLEND_OPT + first * 4u, cnt);
++            radeon_emit_array(sx_mrt_blend_opt + first, cnt);
++            memcpy(cmd_buffer->cs->tracked_regs.sx_mrt_blend_opt + first, sx_mrt_blend_opt + first,
++                   sizeof(uint32_t) * cnt);
++            cmd_buffer->cs->b->context_roll = true;
++         }
++      }
++   } else {
++      radeon_opt_set_context_regn(R_028780_CB_BLEND0_CONTROL, cb_blend_control,
++                                  cmd_buffer->cs->tracked_regs.cb_blend_control, MAX_RTS);
++      if (pdev->info.has_rbplus) {
++         radeon_opt_set_context_regn(R_028760_SX_MRT0_BLEND_OPT, sx_mrt_blend_opt,
++                                     cmd_buffer->cs->tracked_regs.sx_mrt_blend_opt, MAX_RTS);
++      }
+    }
+ 
+    if (pdev->info.gfx_level >= GFX12) {
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+index 434000c..eb02cfe 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -307,6 +307,32 @@ struct radv_cmd_state {
+ #define RADV_PREFETCH_CACHE_SIZE 64u
+    uint64_t prefetched_shader_vas[RADV_PREFETCH_CACHE_SIZE];
+ 
++   struct radv_shader *emitted_shaders[MESA_VULKAN_SHADER_STAGES];
++   struct radv_shader *emitted_last_vgt_shader;
++   VkShaderStageFlags emitted_active_stages;
++
++   bool has_emitted_window_scissor;
++   uint32_t emitted_window_scissor_tl;
++   uint32_t emitted_window_scissor_br;
++   uint32_t emitted_screen_scissor_br;
++
++   bool has_prev_render_sig;
++   uint32_t prev_render_color_att_count;
++   uint8_t prev_render_color_valid_mask;
++   VkFormat prev_render_color_formats[MAX_RTS];
++   uint32_t prev_render_cb_color_info[MAX_RTS];
++   uint32_t prev_render_cb_color_attrib[MAX_RTS];
++   uint32_t prev_render_color_samples;
++   uint32_t prev_render_ds_samples;
++   uint32_t prev_render_max_samples;
++   VkImageAspectFlags prev_render_ds_aspects;
++   VkFormat prev_render_ds_format;
++   bool prev_render_has_ds_iview;
++   bool prev_render_has_vrs_iview;
++   VkExtent2D prev_render_vrs_texel_size;
++   uint32_t prev_render_sample_loc_count;
++   bool prev_render_viewport_clamp01;
++
+    struct radv_graphics_pipeline *graphics_pipeline;
+    struct radv_shader_part *emitted_vs_prolog;
+    struct radv_shader *gs_copy_shader;
+diff --git a/src/amd/vulkan/radv_device.h b/src/amd/vulkan/radv_device.h
+index b6d920a..54b7c6a 100644
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -384,13 +384,14 @@ VkResult radv_device_init_utrace(struct radv_device *device);
+ void radv_device_finish_utrace(struct radv_device *device);
+ 
+ #define RADV_DARWIN_OPT_PREFETCH_DEDUP (1u << 0)
++#define RADV_DARWIN_OPT_STATE_DEDUP    (1u << 1)
+ 
+ static inline uint32_t
+ radv_darwin_opt_flags(void)
+ {
+    static int cached = -1;
+    if (unlikely(cached < 0)) {
+-      uint32_t mask = RADV_DARWIN_OPT_PREFETCH_DEDUP;
++      uint32_t mask = RADV_DARWIN_OPT_PREFETCH_DEDUP | RADV_DARWIN_OPT_STATE_DEDUP;
+       const char *env_mask = getenv("RADV_DARWIN_OPT_MASK");
+       if (env_mask && *env_mask)
+          mask = (uint32_t)strtoul(env_mask, NULL, 0);
+@@ -399,6 +400,9 @@ radv_darwin_opt_flags(void)
+          env_no_pref = getenv("RADV_DARWIN_NO_PREFETCH_DEDUP");
+       if (env_no_pref && env_no_pref[0] == '1')
+          mask &= ~RADV_DARWIN_OPT_PREFETCH_DEDUP;
++      const char *env_no_state = getenv("RADV_NO_STATE_DEDUP");
++      if (env_no_state && env_no_state[0] == '1')
++         mask &= ~RADV_DARWIN_OPT_STATE_DEDUP;
+       cached = (int)mask;
+    }
+    return (uint32_t)cached;
+@@ -410,4 +414,10 @@ radv_darwin_opt_prefetch_dedup_enabled(void)
+    return (radv_darwin_opt_flags() & RADV_DARWIN_OPT_PREFETCH_DEDUP) != 0u;
+ }
+ 
++static inline bool
++radv_darwin_opt_state_dedup_enabled(void)
++{
++   return (radv_darwin_opt_flags() & RADV_DARWIN_OPT_STATE_DEDUP) != 0u;
++}
++
+ #endif /* RADV_DEVICE_H */

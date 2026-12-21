@@ -27,9 +27,9 @@
 
 | kext | 版本 | 作用 |
 |---|---|---|
-| `PhxBringup.kext` | 1.0.83 | GPU 核心驱动：PCI、经 PSP 加载固件、SMU 电源管理、显存、命令环、fence、自适应频率、视频引擎。由 OpenCore 加载。 |
-| `StrixAMDFB.kext` | 1.9.0 | 内置 eDP 屏与外接 HDMI 的帧缓冲：EDID、时序、背光、HDR。安装到辅助内核集合。 |
-| `PhxAccel.kext` | 0.1 | IOAccelerator 桥接，使 WindowServer 与 Metal 能使用 GPU。安装到辅助内核集合。PolyForm 非商业许可。 |
+| `PhxBringup.kext` | 1.0.90 | GPU 核心驱动：PCI、经 PSP 加载固件、SMU 电源管理、显存、命令环、fence、零 SDMA 3 槽直写翻页与 Submit 搭车提交、VBL 后台突发节流（`bg_pace_v2`）、自适应频率、视频引擎。由 OpenCore 加载。 |
+| `StrixAMDFB.kext` | 1.9.0（源码）/ 1.8.0（预编译） | 内置 eDP 屏与外接 HDMI 的帧缓冲：EDID、时序、背光、HDR、硬件 LUT 与 Night Shift 管线色彩（`StrixPipeColor`）。安装到辅助内核集合。 |
+| `PhxAccel.kext` | 0.1 | IOAccelerator 桥接，提供硬件 LUT 协商（`debug.phxagdc_lut`）、管线色彩转发、Release 模式表面步调与零 SDMA 直写翻页衔接。安装到辅助内核集合。PolyForm 非商业许可。 |
 
 ### 用户态（`userspace/`）
 
@@ -38,8 +38,8 @@
 | `mesboot` | 启动 GPU 微控制器（MES、RLC）与 VCN 视频引擎，并把命令环交给 kext |
 | `phxwake_fast` / `phxwaked` | 开机与 S4 唤醒时以单进程快速初始化 GPU 与 VCN |
 | `phxctl`、`fwplan`、`regdump96` | 命令行辅助工具：与 kext 通信、规划固件加载、只读寄存器转储 |
-| `NVMTLDriver` | 将 Metal 转换为 Vulkan 的用户态插件（内置 NullMoth v3.2 翻译器、双 Worker 着色器预编译、精确 CU 核心数上报与 321 槽位描述符数组支持）。PolyForm 非商业许可 |
-| `mesa-patches/` | 让 Mesa RADV 在 macOS 上基于 `PhxBringup` 运行的补丁集（`0001..0013`），包含跳过无用 `BO_HANDLES` 组装的提交优化 |
+| `NVMTLDriver` | 将 Metal 转换为 Vulkan 的用户态插件（内置 NullMoth v3.2 翻译器、单 Pass 融合 GPU DCC-Diff 直写扫描输出、原生 RADV Submit 搭车提交、Zen 5 P-core 拓扑亲和、双 Worker 着色器预编译、精确 CU 核心数上报与 321 槽位描述符数组支持）。PolyForm 非商业许可 |
+| `mesa-patches/` | 让 Mesa RADV 在 macOS 上基于 `PhxBringup` 运行的补丁集（`0001..0017`），包含原生直写提交 TLS 搭车导出与 PM4 瘦身优化（`-35% ~ -52%`） |
 | `vkshim` | 供 FFmpeg 使用的精简 Vulkan 加载器（`libvulkan.dylib`） |
 | `libvcnvt`、`StrixVCNDecoder`、`StrixVCNEncoder` | 通过 FFmpeg Vulkan Video 在 VCN 4.0.5 上实现 VideoToolbox 硬件解码（支持 B 帧解码序直出与全范围/视频范围 LUT 转换）与硬件编码 |
 | `ffmpeg-build/` | FFmpeg 8 动态库的构建脚本 |

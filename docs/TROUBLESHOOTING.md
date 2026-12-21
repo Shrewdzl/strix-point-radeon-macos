@@ -21,6 +21,11 @@ Create these files (any content) to change behaviour on the next boot or wake. D
 | `/Users/Shared/gpu/phxhdmi-off` (or boot-arg `-strixnoext`) | Disable external HDMI completely |
 | `/Users/Shared/gpu/phxgcg-off` | Disable GPU clock gating |
 | `/Users/Shared/gpu/phxboot-slow`, `/Users/Shared/gpu/phxwake-slow` | Use the slower, conservative bring-up path instead of the fast one |
+| `/Users/Shared/gpu/phx-no-lut` | Disable hardware LUT negotiation (`debug.phxagdc_lut=0`) and revert to legacy WindowServer colour path |
+| `/Users/Shared/gpu/phx-no-direct` | Disable zero-SDMA 3-slot direct scanout (`debug.phxscanout_direct=0`) and revert to async SDMA copies |
+| `/Users/Shared/gpu/phxboot-no-q3` | Disable secondary GFX high-priority queue (`q3`) and stay in single-queue `q1` mode |
+| `/Users/Shared/gpu/nvmtl-no-p0-snap`, `/Users/Shared/gpu/nvmtl-no-p3k`, `/Users/Shared/gpu/nvmtl-no-p3k-piggyback` | Hot-disable `NVMTLDriver` render snapshot, inline `ext_gen`, or native RADV submit piggyback |
+| `/Users/Shared/gpu/nvmtl-no-fused-diff`, `/Users/Shared/gpu/nvmtl-no-direct-dirty`, `/Users/Shared/gpu/nvmtl-no-passopt`, `/Users/Shared/gpu/nvmtl-no-pump` | Hot-disable fused GPU DCC-Diff, dirty-rect tracking, pass/barrier optimization, or wakeup pump optimization |
 | `sudo nvram -d phxfb-boot` | Make WindowServer use the firmware framebuffer on the next boot |
 
 ## Display Boot-args
@@ -61,12 +66,19 @@ Two runtime switches can help isolate performance or stability problems (they re
 |---|---|
 | `sudo sysctl debug.phx_dvfs_auto=0` | Turn off adaptive clock tiers (simple boost only) |
 | `sudo sysctl debug.phx_wb_fence=0` | Use the older VRAM-based GPU fence instead of the low-overhead one |
+| `sudo sysctl debug.phx_bg_pace_v2=0` | Disable VBL-coordinated background GFX burst pacing |
+| `sudo sysctl debug.phxscanout_direct=0` | Immediately fall back from direct scanout to async SDMA copies |
+| `sudo sysctl debug.strix_pipecolor=0` | Ignore `PhxAccel` hardware pipe colour updates in `StrixAMDFB` |
 
-Optional per-process Metal environment variables for debugging:
+Optional per-process Metal and RADV environment variables for debugging:
 
 | Environment variable | Effect |
 |---|---|
 | `NVMTL_COMPUTE_WRITE_ALL=1` | Force all compute buffer bindings to be tracked as writable |
 | `NVMTL_COMPUTE_WAVE_SIZE=32` | Opt-in Wave32 compute subgroup sizing (automatically injects `RADV_PERFTEST=cswave32`) |
+| `NVMTL_SCANOUT_DIRECT=0` | Disable direct scanout for a single process (e.g. standalone video decode probes) |
+| `RADV_NO_PREFETCH_DEDUP=1` | Disable RADV per-CB shader L2 prefetch deduplication |
+| `RADV_NO_STATE_DEDUP=1` | Disable RADV dynamic rendering, shader, scissor and blend state deduplication |
+| `RADV_NO_DCC64_CLEAR=1` | Disable RADV `64×64` small-surface DCC threshold and minimal clear restore |
 
 When reporting a bug, include the log, the `ioreg` output, your `boot-args` and the steps to reproduce.

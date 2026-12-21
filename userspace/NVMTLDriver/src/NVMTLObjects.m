@@ -866,6 +866,7 @@ static void nvmtl_res2_pressure(uint64_t want) {
     nvmtl_res2_kick(1);
 }
 static void nvmtl_res2_note_use(__unsafe_unretained NVMTLTexture *texObj) {
+    if (__builtin_expect(nvmtl_vk_p1_hotpath_on() && !nvmtl_res2_on(), 1)) return;
     __atomic_store_n(&texObj->_lastUse, atomic_load(&gRes2Tick), __ATOMIC_RELAXED);
     if (!__atomic_load_n(&texObj->_lruReg, __ATOMIC_ACQUIRE)) {
         int expectedVal = 0;
@@ -1555,15 +1556,25 @@ static void nvmtl_shd_add(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_u
         if (y0 < q[1]) q[1] = y0;
         if (x1 > q[2]) q[2] = x1;
         if (y1 > q[3]) q[3] = y1;
+        nvmtl_sd_region_add(&cb->_shdReg[i], x0, y0, x1, y1, r->_i.w, r->_i.h);
         return;
     }
-    if (cb->_shdN < 4) { const uint32_t i = cb->_shdN++; cb->_shdT[i] = key; cb->_shdR[i][0] = x0; cb->_shdR[i][1] = y0; cb->_shdR[i][2] = x1; cb->_shdR[i][3] = y1; return; }
+    if (cb->_shdN < 4) {
+        const uint32_t i = cb->_shdN++;
+        cb->_shdT[i] = key;
+        cb->_shdR[i][0] = x0; cb->_shdR[i][1] = y0; cb->_shdR[i][2] = x1; cb->_shdR[i][3] = y1;
+        memset(&cb->_shdReg[i], 0, sizeof(cb->_shdReg[i]));
+        nvmtl_sd_region_add(&cb->_shdReg[i], x0, y0, x1, y1, r->_i.w, r->_i.h);
+        return;
+    }
     cb->_shdOverflow = YES;
 }
 static void nvmtl_surf_dirty_att(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf) return;
+    nvmtl_surf_dep_add_write(&cb->_surfDeps, (uint32_t)IOSurfaceGetID(r->_surf));
+    if (r->_wsShadow) atomic_fetch_add_explicit(&r->_wsWriteGen, 1ull, memory_order_release);
     nvmtl_surf_prepare_import(r);
     if (!cb->_surfDirty) cb->_surfDirty = [NSMutableSet new];
     [cb->_surfDirty addObject:r];
@@ -1859,33 +1870,87 @@ static BOOL nvmtl_surface_full_overwrite(NVMTLTexture *t, MTLRegion r, NSUIntege
 // A recorded overwrite only defines contents for subsequent commands in this
 // command buffer. Do not promote global Seed/generation state before it executes:
 // an abandoned command buffer must leave SurfaceIn able to restore CPU contents.
+static inline void nvmtl_cb_surf_overwrites_add(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLTexture *r) {
+    if (!cb || !r) return;
+    void *ptr = (__bridge void *)r;
+    for (uint8_t i = 0u; i < cb->_surfOwFastN; i++) {
+        if (cb->_surfOwFast[i] == ptr) return;
+    }
+    if (cb->_surfOwFastN < 4u) {
+        cb->_surfOwFast[cb->_surfOwFastN++] = ptr;
+        return;
+    }
+    if (!cb->_surfOverwrites) cb->_surfOverwrites = [NSMutableSet new];
+    [cb->_surfOverwrites addObject:r];
+}
+static inline BOOL nvmtl_cb_surf_overwrites_has(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLTexture *r) {
+    if (!cb || !r) return NO;
+    void *ptr = (__bridge void *)r;
+    for (uint8_t i = 0u; i < cb->_surfOwFastN; i++) {
+        if (cb->_surfOwFast[i] == ptr) return YES;
+    }
+    return cb->_surfOverwrites && [cb->_surfOverwrites containsObject:r];
+}
 static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf) return;
     if (r->_rtShadow) nvmtl_rt_shadow_sync_in(cb, r, NO);
-    if (!cb->_surfOverwrites) cb->_surfOverwrites = [NSMutableSet new];
-    [cb->_surfOverwrites addObject:r];
+    nvmtl_cb_surf_overwrites_add(cb, r);
 }
 static BOOL nvmtl_surface_pending_write(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLTexture *texObj);
+static int nvmtl_hdt_on(void);
 static void nvmtl_hdt_read(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLTexture *r);
 static void nvmtl_hdt_kernel(NVMTLCommandBuffer *cb, const char *name);
 static void nvmtl_surface_in_for_cb(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLTexture *t) {
     if (!t) return;
     __unsafe_unretained NVMTLTexture *r = t->_parent ? t->_parent : t;
+    const int p1On = nvmtl_vk_p1_hotpath_on();
+    if (__builtin_expect(p1On && cb != nil && !t->_y422Surf && r->_surf != NULL &&
+                         !r->_hostOn && !r->_rtShadow && !r->_clientWritten && !nvmtl_hdt_on(), 1)) {
+        const uint32_t seenSlot = (uint32_t)(((uintptr_t)(__bridge void *)r >> 6) & 63u);
+        const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
+        if (cb->_surfInSeen[seenSlot].tex == (uintptr_t)(__bridge void *)r &&
+            cb->_surfInSeen[seenSlot].seed == curSeed) {
+            return;
+        }
+    }
+    if (cb) {
+        IOSurfaceRef depSurf = r->_surf ? r->_surf : t->_y422Surf;
+        if (depSurf) {
+            uint32_t depSid = 0u;
+            if (depSurf == r->_surf) {
+                depSid = r->_surfId;
+                if (__builtin_expect(depSid == 0u, 0)) {
+                    depSid = (uint32_t)IOSurfaceGetID(depSurf);
+                    r->_surfId = depSid;
+                }
+            } else {
+                depSid = (uint32_t)IOSurfaceGetID(depSurf);
+            }
+            nvmtl_surf_dep_add_read(&cb->_surfDeps, depSid);
+        }
+    }
     nvmtl_hdt_read(cb, r);
     if (!t->_y422Surf && (!r->_surf || r->_hostOn)) {
-        if (r->_rtShadow && (!cb || ![cb->_surfOverwrites containsObject:r])) {
+        if (r->_rtShadow && (!cb || !nvmtl_cb_surf_overwrites_has(cb, r))) {
             nvmtl_rt_shadow_sync_in(cb, r, YES);
         }
         return;
     }
-    if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
+    if (cb && r->_surf && nvmtl_cb_surf_overwrites_has(cb, r)) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
     [t nvmtlSurfaceIn];
+    if (p1On && cb != nil && !t->_y422Surf && r->_surf != NULL &&
+        !r->_hostOn && !r->_rtShadow && !r->_clientWritten &&
+        __atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE)) {
+        const uint32_t seenSlot = (uint32_t)(((uintptr_t)(__bridge void *)r >> 6) & 63u);
+        cb->_surfInSeen[seenSlot].tex = (uintptr_t)(__bridge void *)r;
+        cb->_surfInSeen[seenSlot].seed = __atomic_load_n(&r->_surfSeed, __ATOMIC_RELAXED);
+    }
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -2086,9 +2151,11 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     __atomic_store_n(&t->_blCachedView, NULL, __ATOMIC_RELEASE);
     { static int said; if (said++ < 8) nvlog("texture swizzle: format %lu samples r,g,b,a <- %u,%u,%u,%u", (unsigned long)d.pixelFormat, s4[0], s4[1], s4[2], s4[3]); }
 }
+static void nvmtl_scanout_direct_on_shadow_dealloc(const void *texPtr);
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
+    if (!_parent && _wsShadow) nvmtl_scanout_direct_on_shadow_dealloc((__bridge void *)self);
     // the heap slot goes back to the dummies BEFORE any view or buffer view it names is destroyed, so no slot ever
     // holds the index of a dead view (NVK reissues a destroyed view's descriptor index to the next view created)
     if (_resid) nvmtl_resid_texture_gone(_resid);
@@ -2279,40 +2346,110 @@ static int nvmtl_surfout_by_import(nvk_cmdbuf *c, NVMTLTexture *t) {
 }
 // Round 139: a shadow surface's part copies the rectangle it wrote (nvmtl_shd_add) into the surface's pages, in the same
 // submission. 0 = the pages are current when the part's fence is (copied, or nothing written), -1 = not done here.
-static _Atomic unsigned long long g_shd_n, g_shd_px, g_shd_full, g_shd_none, g_shd_fail, g_shd_skip, g_shd_reload;
+static _Atomic unsigned long long g_shd_n, g_shd_px, g_shd_full, g_shd_none, g_shd_fail, g_shd_skip, g_shd_reload, g_shd_coalesced;
 // Round 139b: the copy-out is lazy. WindowServer scissors every composite pass to the whole screen, so each part copied
 // the whole 20 MB surface (12288 of 12288 whole, ~116 a second after a reboot), and nothing read those pages: every
 // reader of the assembly surfaces is a WindowServer pass through the shadow, the surfaces are mapped in no other process,
 // and the only CPU locks of any surface in WindowServer are this driver's own (dtrace, 5 s, 2026-11-25). A part now copies
 // the whole shadow only when the last copy is older than NVMTL_WSSHADOW_COPYOUT_MS (1000), so the pages are at most that
 // stale at the next write. /Users/Shared/gpu/nvmtl-wsshadow-copyout or NVMTL_WSSHADOW_COPYOUT=1 copies every part again.
-static uint64_t nvmtl_shd_lazy_ns(void) {
-    static int64_t v = -1;
-    if (v < 0) {
-        const char *e = getenv("NVMTL_WSSHADOW_COPYOUT"), *ms = getenv("NVMTL_WSSHADOW_COPYOUT_MS");
-        const int eager = (e && e[0] == '1') || access("/Users/Shared/gpu/nvmtl-wsshadow-copyout", F_OK) == 0;
-        const uint64_t m = (ms && *ms) ? strtoull(ms, NULL, 10) : 1000ull;
-        v = eager ? 0 : (int64_t)(m * 1000000ull);
-        nvlog("ws-shadow: copy-out %s", eager ? "after every part that writes (eager)" : "lazy - the whole shadow at most once per interval, at a part that writes");
+// Under debug.phxagdc_lut=1, CoreDisplay skips GPUPass and hands CoreDisplay Assembly directly to PhxAccel
+// SDMA scanout, so lazy copy-out turns display output into ~2 fps. Auto-switch to eager copy-out whenever
+// debug.phxagdc_lut != 0 (cached 1 s, overridable via NVMTL_WSSHADOW_LUT_FORCE=1/0 for offline tests).
+#include "nvmtl_scanout_direct.h"
+#include "nvmtl_ws_pcore.h"
+static int nvmtl_shd_lut_active(void) {
+    static int lutForceMode = -1;
+    static dispatch_once_t lutForceOnce;
+    dispatch_once(&lutForceOnce, ^{
+        const char *lf = getenv("NVMTL_WSSHADOW_LUT_FORCE");
+        if (lf && lf[0] == '1') lutForceMode = 1;
+        else if (lf && lf[0] == '0') lutForceMode = 0;
+    });
+    if (lutForceMode >= 0) return lutForceMode;
+    static _Atomic int lutCached = -1;
+    static _Atomic uint64_t lutCheckedNs = 0;
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int lutOn = atomic_load(&lutCached);
+    if (lutOn < 0 || nowNs - atomic_load(&lutCheckedNs) > 1000000000ull) {
+        int lutVal = 0;
+        size_t lutSz = sizeof(lutVal);
+        lutOn = (sysctlbyname("debug.phxagdc_lut", &lutVal, &lutSz, NULL, 0) == 0 && lutVal != 0) ? 1 : 0;
+        atomic_store(&lutCached, lutOn);
+        atomic_store(&lutCheckedNs, nowNs);
     }
-    return (uint64_t)v;
+    return lutOn;
 }
-static int nvmtl_surfout_shadow(__unsafe_unretained NVMTLCommandBuffer *cb, nvk_cmdbuf *c, __unsafe_unretained NVMTLTexture *r) {
+static uint64_t nvmtl_shd_lazy_ns(void) {
+    static int envForceEager = 0;
+    static int lutForceMode = -1;
+    static uint64_t lazyIntervalNs = 1000000000ull;
+    static dispatch_once_t cfgOnce;
+    dispatch_once(&cfgOnce, ^{
+        const char *e = getenv("NVMTL_WSSHADOW_COPYOUT"), *ms = getenv("NVMTL_WSSHADOW_COPYOUT_MS");
+        const char *lf = getenv("NVMTL_WSSHADOW_LUT_FORCE");
+        envForceEager = ((e && e[0] == '1') || access("/Users/Shared/gpu/nvmtl-wsshadow-copyout", F_OK) == 0) ? 1 : 0;
+        if (lf && lf[0] == '1') lutForceMode = 1;
+        else if (lf && lf[0] == '0') lutForceMode = 0;
+        const uint64_t m = (ms && *ms) ? strtoull(ms, NULL, 10) : 1000ull;
+        lazyIntervalNs = m * 1000000ull;
+    });
+    static _Atomic int lastMode = -1;
+    if (envForceEager) {
+        if (atomic_exchange(&lastMode, 1) != 1)
+            nvlog("ws-shadow: copy-out after every part that writes (eager)");
+        return 0ull;
+    }
+    if (lutForceMode == 1) {
+        if (atomic_exchange(&lastMode, 3) != 3)
+            nvlog("ws-shadow: copy-out eager (phxagdc_lut=1, NVMTL_WSSHADOW_LUT_FORCE=1)");
+        return 0ull;
+    }
+    if (lutForceMode == 0) {
+        if (atomic_exchange(&lastMode, 0) != 0)
+            nvlog("ws-shadow: copy-out lazy - the whole shadow at most once per interval, at a part that writes (NVMTL_WSSHADOW_LUT_FORCE=0)");
+        return lazyIntervalNs;
+    }
+    const int lutOn = nvmtl_shd_lut_active();
+    const int mode = lutOn ? 2 : 0;
+    if (atomic_exchange(&lastMode, mode) != mode) {
+        if (lutOn)
+            nvlog("ws-shadow: copy-out eager (phxagdc_lut=1)");
+        else
+            nvlog("ws-shadow: copy-out lazy - the whole shadow at most once per interval, at a part that writes");
+    }
+    return lutOn ? 0ull : lazyIntervalNs;
+}
+static int nvmtl_surfout_shadow(__unsafe_unretained NVMTLCommandBuffer *cb, nvk_cmdbuf *c, __unsafe_unretained NVMTLTexture *r,
+                                nvmtl_scanout_direct_lease *outLease,
+                                NVMTLTexture * __autoreleasing *outFusedPrevTex) {
+    if (outLease) memset(outLease, 0, sizeof(*outLease));
+    if (outFusedPrevTex) *outFusedPrevTex = nil;
     if (!cb || !c || !r || !r->_wsShadow || !r->_surf || !r->_srcImp || ![r nvmtlSurfaceCopyable]) return -1;
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; BOOL found = NO;
+    nvmtl_sd_region frameReg;
+    memset(&frameReg, 0, sizeof(frameReg));
     for (uint32_t i = 0; i < cb->_shdN; i++) if (cb->_shdT[i] == (__bridge void *)r) {
-        x0 = cb->_shdR[i][0]; y0 = cb->_shdR[i][1]; x1 = cb->_shdR[i][2]; y1 = cb->_shdR[i][3]; found = YES; break; }
-    if (!found && cb->_shdOverflow) { x0 = 0; y0 = 0; x1 = r->_i.w; y1 = r->_i.h; found = YES; }
+        x0 = cb->_shdR[i][0]; y0 = cb->_shdR[i][1]; x1 = cb->_shdR[i][2]; y1 = cb->_shdR[i][3];
+        frameReg = cb->_shdReg[i];
+        found = YES; break; }
+    if (!found && cb->_shdOverflow) { x0 = 0; y0 = 0; x1 = r->_i.w; y1 = r->_i.h; frameReg.full = 1u; found = YES; }
     if (!found) { atomic_fetch_add(&g_shd_none, 1); return 0; }
+    if (cb->_shdOverflow) { frameReg.full = 1u; frameReg.count = 0u; }
     const uint64_t lazy = nvmtl_shd_lazy_ns();
     if (lazy) {
+        nvmtl_scanout_direct_mark_all_full();
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (r->_shdLastOut && now - r->_shdLastOut < lazy) {
+        if (!r->_directSysramStale && r->_shdLastOut && now - r->_shdLastOut < lazy) {
+            r->_shdLazySkipped = YES;
             const unsigned long long s = atomic_fetch_add(&g_shd_skip, 1) + 1;
             if (!(s & (s - 1)) || (s & 0x3FFF) == 0)
                 nvlog_census("ws-shadow lazy census: %llu copy-outs skipped, %llu done, %llu reloads from the pages", s,
                              (unsigned long long)atomic_load(&g_shd_n), (unsigned long long)atomic_load(&g_shd_reload));
             return 0;
+        }
+        if (r->_directSysramStale) {
+            nvmtl_scanout_direct_invalidate_sid((uint32_t)IOSurfaceGetID(r->_surf));
         }
         x0 = 0; y0 = 0; x1 = r->_i.w; y1 = r->_i.h; r->_shdLastOut = now;
     }
@@ -2322,17 +2459,57 @@ static int nvmtl_surfout_shadow(__unsafe_unretained NVMTLCommandBuffer *cb, nvk_
     if (!base || !row || imp->base != (void *)base) { atomic_fetch_add(&g_shd_fail, 1); return -1; }
     extern int nvmtl_vk_cmd_copy_image_rect_to_buffer(nvk_cmdbuf *c, nvk_image *img, const nvk_buffer *dst, size_t off, size_t row_bytes,
                                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    if (!lazy) {
+        if (outLease && !r->_directNonShadowSeen && nvmtl_scanout_direct_enabled(nvmtl_shd_lut_active())) {
+            uint32_t syncMs = 0;
+            const int dirRc = nvmtl_scanout_direct_try_record(cb, c, r, row, &frameReg, outLease, &syncMs, outFusedPrevTex);
+            if (dirRc == 1) {
+                r->_shdLazySkipped = NO;
+                r->_directSysramStale = YES;
+                return 0;
+            }
+            if (dirRc == 0) {
+                r->_shdLazySkipped = NO;
+                const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (syncMs > 0u && (r->_directLastSyncNs == 0ull || nowNs - r->_directLastSyncNs >= (uint64_t)syncMs * 1000000ull)) {
+                    if (nvmtl_vk_cmd_copy_image_rect_to_buffer(c, &r->_i, &imp->hb, 0, row, 0, 0, r->_i.w, r->_i.h) == 0) {
+                        r->_directSysramStale = NO;
+                        r->_directLastSyncNs = nowNs;
+                        atomic_fetch_add(&g_nvmtl_sd.stat_sync_dual, 1);
+                    } else {
+                        r->_directSysramStale = YES;
+                    }
+                } else {
+                    r->_directSysramStale = YES;
+                }
+                return 0;
+            }
+        } else if (r->_directSysramStale) {
+            nvmtl_scanout_direct_invalidate_sid((uint32_t)IOSurfaceGetID(r->_surf));
+        } else {
+            nvmtl_scanout_direct_mark_all_full();
+        }
+        if (r->_shdLazySkipped || r->_directSysramStale) {
+            x0 = 0; y0 = 0; x1 = r->_i.w; y1 = r->_i.h;
+        }
+    }
     if (nvmtl_vk_cmd_copy_image_rect_to_buffer(c, &r->_i, &imp->hb, 0, row, x0, y0, x1 - x0, y1 - y0)) { atomic_fetch_add(&g_shd_fail, 1); return -1; }
+    r->_shdLazySkipped = NO;
+    if (r->_directSysramStale) {
+        r->_directSysramStale = NO;
+        r->_directLastSyncNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        atomic_fetch_add(&g_nvmtl_sd.stat_stale_flush, 1);
+    }
     const uint64_t px = (uint64_t)(x1 - x0) * (y1 - y0);
     atomic_fetch_add(&g_shd_px, px);
     if (px == (uint64_t)r->_i.w * r->_i.h) atomic_fetch_add(&g_shd_full, 1);
     const unsigned long long k = atomic_fetch_add(&g_shd_n, 1) + 1;
     if (!(k & (k - 1)) || (k & 0xFFF) == 0) {
         const unsigned long long n = k ? k : 1;
-        nvlog_census("ws-shadow census: %llu copy-outs, %.1f%% of the surface each on average, %llu whole; %llu parts wrote nothing; %llu fell back; %llu skipped (lazy); %llu reloads from the pages",
+        nvlog_census("ws-shadow census: %llu copy-outs, %.1f%% of the surface each on average, %llu whole; %llu parts wrote nothing; %llu fell back; %llu skipped (lazy); %llu coalesced (multi-part); %llu reloads from the pages",
                      k, 100.0 * (double)atomic_load(&g_shd_px) / ((double)n * r->_i.w * r->_i.h), (unsigned long long)atomic_load(&g_shd_full),
                      (unsigned long long)atomic_load(&g_shd_none), (unsigned long long)atomic_load(&g_shd_fail),
-                     (unsigned long long)atomic_load(&g_shd_skip), (unsigned long long)atomic_load(&g_shd_reload));
+                     (unsigned long long)atomic_load(&g_shd_skip), (unsigned long long)atomic_load(&g_shd_coalesced), (unsigned long long)atomic_load(&g_shd_reload));
     }
     return 0;
 }
@@ -2344,6 +2521,20 @@ static BOOL nvmtl_is_windowserver(void) {
         isWindowServer = (progName && !strcmp(progName, "WindowServer")) ? YES : NO;
     });
     return isWindowServer;
+}
+static inline BOOL nvmtl_buf_host_visible(__unsafe_unretained NVMTLBuffer *bufObj) {
+    return bufObj && (bufObj->_storage != MTLStorageModePrivate || bufObj->_hostPtr != NULL ||
+                      bufObj->_b.map != NULL || bufObj->_shadow.map != NULL || bufObj->_syncOut != 0);
+}
+static inline BOOL nvmtl_tex_shared_shader_write(__unsafe_unretained NVMTLTexture *texObj) {
+    if (!texObj) return NO;
+    __unsafe_unretained NVMTLTexture *rootTex = texObj->_parent ? texObj->_parent : texObj;
+    const BOOL canWrite = (texObj->_clientShaderWrite || rootTex->_clientShaderWrite ||
+                           texObj->_tbStorage || rootTex->_tbStorage);
+    if (!canWrite) return NO;
+    if (rootTex->_surf != NULL) return YES;
+    __unsafe_unretained NVMTLBuffer *backBuf = texObj->_backBuf ? texObj->_backBuf : rootTex->_backBuf;
+    return nvmtl_buf_host_visible(backBuf);
 }
 static int nvmtl_no_rt_shadow_on(void) {
     static int disabled;
@@ -2622,6 +2813,13 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
         if (r->_rtShadow) nvmtl_rt_shadow_sync_in(nil, r, YES);
         return;
     }
+    if (__builtin_expect(nvmtl_vk_p1_hotpath_on() && !r->_clientWritten && !r->_vramOn &&
+                         !nvmtl_vk_surface_share_on() &&
+                         __atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE) &&
+                         __atomic_load_n(&r->_surfGen, __ATOMIC_RELAXED) == 0u &&
+                         IOSurfaceGetSeed(r->_surf) == __atomic_load_n(&r->_surfSeed, __ATOMIC_RELAXED), 1)) {
+        return;
+    }
     __attribute__((objc_precise_lifetime)) NVMTLSurfaceMonitor *surfMon = nvmtl_surface_sync(r);
     os_unfair_lock *surfLockGuard __attribute__((cleanup(nvmtl_unfair_unlock_cleanup))) = &surfMon->_lock;
     os_unfair_lock_lock(surfLockGuard);
@@ -2641,13 +2839,16 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
                                            r->_surfSeed, now, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull);
         os_unfair_lock_unlock(&g_ps_lock);
         if (covered) {
-            r->_surfSeed = now; g_surfin_plane_skip++;
+            __atomic_store_n(&r->_surfSeed, now, __ATOMIC_RELEASE);
+            g_surfin_plane_skip++;
             static unsigned no; if (no++ < 6 || no % 5000 == 0) nvlog("surface-in SKIPPED (only our own writes to other planes since the last sync): %llu so far", g_surfin_plane_skip);
             return;
         }
     }
     if (![r nvmtlSurfaceCopyable]) return;
     if (r->_wsShadow && r->_surfSynced) {
+        atomic_fetch_add_explicit(&r->_wsWriteGen, 1ull, memory_order_release);
+        nvmtl_scanout_direct_mark_all_full();
         const unsigned long long k = atomic_fetch_add(&g_shd_reload, 1) + 1;
         if (k <= 16 || !(k & (k - 1)))
             nvlog("ws-shadow: surface %u reloaded from its pages (seed %u -> %u: another writer) - #%llu; with the lazy copy-out the pages may be up to a second old",
@@ -2655,7 +2856,9 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     }
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
       if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
-          r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
+          __atomic_store_n(&r->_surfSeed, now, __ATOMIC_RELEASE);
+          __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
+          g_surfin_skip++;
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; } }
     uint32_t seed = 0;
@@ -2682,7 +2885,9 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     if (!rc && !byImport && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
-    r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
+    __atomic_store_n(&r->_surfGen, vgen, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->_surfSeed, seed, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
     g_surfin_copy++; if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
     }
@@ -2702,8 +2907,9 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
         IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed);
         if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
         if (unlocked != kIOReturnSuccess) { nvlog("G13 surface-out(import): IOSurfaceUnlock FAILED"); return NO; }
-        r->_surfSeed = seed; r->_surfSynced = YES;
-        r->_surfGen = 0;
+        __atomic_store_n(&r->_surfGen, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&r->_surfSeed, seed, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
         return YES;
     }
 }
@@ -2761,8 +2967,9 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                                                    : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
     if (r->_vramOn && (dirtied || !marked)) {
         uint32_t seed = IOSurfaceGetSeed(r->_surf);
-        r->_surfSeed = seed; r->_surfSynced = YES;
-        r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, seed);
+        __atomic_store_n(&r->_surfGen, nvmtl_vram_tag_bump(r->_surf, r->_plane, seed), __ATOMIC_RELAXED);
+        __atomic_store_n(&r->_surfSeed, seed, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
         if (dirtied && marked > 0) nvmtl_surface_remark_later(r, seed);
         static unsigned nd; if (nd++ < 6 || nd % 5000 == 0) nvlog("surface-out -> dirty, no copy (%ux%u surface %u seed %u, #%u)", r->_i.w, r->_i.h, (unsigned)IOSurfaceGetID(r->_surf), seed, nd);
         return YES;
@@ -2790,8 +2997,10 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
         os_unfair_lock_unlock(&g_ps_lock);
     }
     if (rc || unlocked != kIOReturnSuccess) { nvlog("G13 surface-out: readback FAILED (%ux%u)", r->_i.w, r->_i.h); return NO; }
-    r->_surfSeed = seed; r->_surfSynced = YES;
-    r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vk_surface_share_on() ? nvmtl_vram_gen(r->_surf, r->_plane) : 0;
+    const uint32_t outGen = r->_vramOn ? r->_surfGen : nvmtl_vk_surface_share_on() ? nvmtl_vram_gen(r->_surf, r->_plane) : 0u;
+    __atomic_store_n(&r->_surfGen, outGen, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->_surfSeed, seed, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
     if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-out #%u: %ux%u surface %p seed %u, %.2f ms", n, r->_i.w, r->_i.h,
         (void *)r->_surf, seed, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6);
@@ -3101,6 +3310,11 @@ static BOOL nvmtl_replace_deferred(NVMTLTexture *t, const void *bytes, size_t ro
             [self nvi]->w, [self nvi]->h, nvmtl_surf_id(self), nz, nn); }
       nvtrace_scope_restore(was); }
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceIn];
+    { NVMTLTexture *rootTex = _parent ? _parent : self;
+      if (rootTex->_wsShadow) {
+          atomic_fetch_add_explicit(&rootTex->_wsWriteGen, 1ull, memory_order_release);
+          nvmtl_scanout_direct_mark_all_full();
+      } }
     if (nvmtl_replace_deferred(self, bytes, row, region, (uint32_t)level + _baseLevel, _baseSlice)) nvmtl_mip_autofill(self, bytes, row, region, level);
     else if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
@@ -3119,6 +3333,11 @@ static BOOL nvmtl_replace_deferred(NVMTLTexture *t, const void *bytes, size_t ro
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
+    { NVMTLTexture *rootTex = _parent ? _parent : self;
+      if (rootTex->_wsShadow) {
+          atomic_fetch_add_explicit(&rootTex->_wsWriteGen, 1ull, memory_order_release);
+          nvmtl_scanout_direct_mark_all_full();
+      } }
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
     if (!vol && (region.size.depth > 1 || region.origin.z)) { nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z); return; }
     NSUInteger per = img ? img : row * region.size.height; int rc = 0;
@@ -4658,10 +4877,13 @@ static inline void nvmtl_enc_retain_resource(__unsafe_unretained NVMTLRenderComm
     if (__builtin_expect(!cmdBuf, 0)) return;
     const uintptr_t resAddr = (uintptr_t)(__bridge void *)resource;
     const uint32_t cacheSlot = (uint32_t)((resAddr >> 6) & 127u);
-    if (__atomic_load_n(&cmdBuf->_seenRes[cacheSlot], __ATOMIC_ACQUIRE) == resAddr) return;
+    const uintptr_t w0 = cmdBuf->_seenRes[cacheSlot][0];
+    if (w0 == resAddr) return;
+    if (nvmtl_vk_p1_hotpath_on() && cmdBuf->_seenRes[cacheSlot][1] == resAddr) return;
     nvmtl_retain_resource(cmdBuf, resource);
-    __atomic_store_n(&cmdBuf->_seenRes[cacheSlot], resAddr, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&cmdBuf->_seenResCount, 1u, __ATOMIC_RELAXED);
+    cmdBuf->_seenRes[cacheSlot][1] = w0;
+    cmdBuf->_seenRes[cacheSlot][0] = resAddr;
+    cmdBuf->_seenResCount++;
 }
 static inline void nvmtl_bind_embedded_unretained(__unsafe_unretained NVMTLCommandBuffer *cmdBuf,
                                                   uint32_t stageSet,
@@ -5254,7 +5476,7 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
 @end
 
 @interface NVMTLRenderCommandEncoder () { @public BOOL _hzFull; uint32_t _hzAttSkip; } @end   // NVMTL_HAZARD: keeps render passes; untracked attachments
-@interface NVMTLRenderCommandEncoder () { @public uint8_t _shMask; BOOL _shPend; uint32_t _shFrom; } @end   // round 139: colour attachments that are shadow surfaces
+@interface NVMTLRenderCommandEncoder () { @public uint8_t _shMask; BOOL _shPend; uint32_t _shFrom; uint32_t _shPendRect[4]; } @end   // round 139/173: colour attachments that are shadow surfaces (lazy-on-draw scissor)
 @interface NVMTLRenderCommandEncoder () {
     @public uint8_t _selfSlotN;
     BOOL _selfSwappedAny;
@@ -5364,8 +5586,27 @@ static NVMTLSnapLease *nvmtl_snap_pool_acquire(uint32_t vkFmt, uint32_t bytesPer
     return leaseObj;
 }
 typedef struct {
+    BOOL hasViewport;
+    float viewport[6];
+    int cull;
+    BOOL hasStencilRef;
+    uint32_t stencilRef[2];
+    float depthBias[3];
+    float blendColor[4];
+    uint8_t depthClip;
+    uint8_t polyLines;
+    __unsafe_unretained NVMTLDepthStencilState *dsObj;
+    BOOL dbOn;
+    float dbLo;
+    float dbHi;
+} nvmtl_snap_dyn_state;
+typedef struct {
     nvk_copy_rect copyRect;
+    nvk_copy_rect writeRect;
     uint32_t scissorRect[4];
+    nvmtl_snap_dyn_state dyn;
+    nvmtl_self_slot selfSlots[4];
+    uint8_t selfSlotCount;
     __unsafe_unretained NVMTLRenderPipelineState *basePso;
     __unsafe_unretained NVMTLRenderPipelineState *selectedPso;
     uint32_t vbufBytesMask;
@@ -5400,9 +5641,11 @@ typedef struct {
     NSInteger baseVertex;
 } nvmtl_snap_batch_entry;
 typedef struct {
+    uint16_t savedMask;
     __unsafe_unretained NVMTLRenderPipelineState *basePso;
     BOOL hasScissor;
     uint32_t scissorRect[4];
+    nvmtl_snap_dyn_state dyn;
     uint32_t vbufBoundMask;
     uint32_t fbufBoundMask;
     uint32_t vbufBytesMask;
@@ -5431,6 +5674,9 @@ struct nvmtl_snap_batch_state {
     uint64_t totalArea;
     nvmtl_self_slot slots[8];
     uint8_t slotCount;
+    nvmtl_snap_dyn_state curDyn;
+    uint8_t curDynValid;
+    uint8_t curDynDeferred;
     nvmtl_snap_batch_entry entries[NVMTL_SNAP_BATCH_MAX];
     nvmtl_snap_saved_state savedState;
 };
@@ -5462,6 +5708,8 @@ static struct nvmtl_snap_batch_state *nvmtl_snap_batch_acquire(void) {
             memset(&reused->passSig, 0, sizeof reused->passSig);
             reused->totalArea = 0ull;
             reused->slotCount = 0u;
+            reused->curDynValid = 0u;
+            reused->curDynDeferred = 0u;
             reused->savedState.basePso = nil;
             reused->savedState.hasScissor = NO;
             reused->savedState.vbufBoundMask = 0u;
@@ -5546,27 +5794,44 @@ static inline uint32_t nvmtl_enc_end_render_flags(__unsafe_unretained NVMTLRende
     uint32_t endFlags = 0u;
     if (skipEndBar) endFlags |= NVMTL_END_RENDER_SKIP_BARRIER;
     if (enc && enc->_passRtClientShaderWrite) endFlags |= NVMTL_END_RENDER_RT_STORAGE;
+    if (enc && enc->_passClientShaderWrite) endFlags |= NVMTL_END_RENDER_GLOBAL_BARRIER;
     return endFlags;
 }
 #define NVMTL_SNAP_BATCH_DEFAULT_MAX_AREA 1048576ull
 #define NVMTL_SNAP_BATCH_SPARSE_MAX_AREA 262144ull
 #define NVMTL_SNAP_BATCH_MAX_TOTAL_AREA 2097152ull
+#define NVMTL_SNAP_BATCH_P0_DEFAULT_MAX_AREA 2621440ull
+#define NVMTL_SNAP_BATCH_P0_SPARSE_MAX_AREA 1048576ull
+#define NVMTL_SNAP_BATCH_P0_MAX_TOTAL_AREA 5242880ull
 static uint64_t nvmtl_snap_batch_max_area(void) {
-    static _Atomic uint64_t cachedLimit = UINT64_MAX;
-    const uint64_t existing = atomic_load_explicit(&cachedLimit, memory_order_relaxed);
-    if (__builtin_expect(existing != UINT64_MAX, 1)) return existing;
-    uint64_t resolved = NVMTL_SNAP_BATCH_DEFAULT_MAX_AREA;
-    const char *envVal = getenv("NVMTL_SNAP_BATCH_MAX_AREA");
-    if (envVal && envVal[0] >= '0' && envVal[0] <= '9') {
-        char *endPtr = NULL;
-        errno = 0;
-        const unsigned long long parsed = strtoull(envVal, &endPtr, 10);
-        if (errno == 0 && endPtr && endPtr != envVal && *endPtr == '\0') {
-            resolved = parsed > NVMTL_SNAP_BATCH_MAX_TOTAL_AREA ? NVMTL_SNAP_BATCH_MAX_TOTAL_AREA : (uint64_t)parsed;
+    static _Atomic uint64_t envOverride = UINT64_MAX;
+    uint64_t ov = atomic_load_explicit(&envOverride, memory_order_relaxed);
+    if (__builtin_expect(ov == UINT64_MAX, 0)) {
+        ov = UINT64_MAX - 1ull;
+        const char *envVal = getenv("NVMTL_SNAP_BATCH_MAX_AREA");
+        if (envVal && envVal[0] >= '0' && envVal[0] <= '9') {
+            char *endPtr = NULL;
+            errno = 0;
+            const unsigned long long parsed = strtoull(envVal, &endPtr, 10);
+            if (errno == 0 && endPtr && endPtr != envVal && *endPtr == '\0') {
+                ov = parsed > NVMTL_SNAP_BATCH_P0_MAX_TOTAL_AREA ? NVMTL_SNAP_BATCH_P0_MAX_TOTAL_AREA : (uint64_t)parsed;
+            }
         }
+        atomic_store_explicit(&envOverride, ov, memory_order_relaxed);
     }
-    atomic_store_explicit(&cachedLimit, resolved, memory_order_relaxed);
-    return resolved;
+    const uint32_t p0Mask = nvmtl_vk_p0_snap_mask();
+    const uint64_t defMax = (p0Mask & NVMTL_P0_SNAP_CAP_EXACT)
+        ? NVMTL_SNAP_BATCH_P0_DEFAULT_MAX_AREA : NVMTL_SNAP_BATCH_DEFAULT_MAX_AREA;
+    if (ov != UINT64_MAX - 1ull) return ov;
+    return defMax;
+}
+static inline uint64_t nvmtl_snap_batch_sparse_max_area(void) {
+    return (nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_CAP_EXACT)
+        ? NVMTL_SNAP_BATCH_P0_SPARSE_MAX_AREA : NVMTL_SNAP_BATCH_SPARSE_MAX_AREA;
+}
+static inline uint64_t nvmtl_snap_batch_max_total_area(void) {
+    return (nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_CAP_EXACT)
+        ? NVMTL_SNAP_BATCH_P0_MAX_TOTAL_AREA : NVMTL_SNAP_BATCH_MAX_TOTAL_AREA;
 }
 static inline NSUInteger nvmtl_snap_tri_count(MTLPrimitiveType primType, NSUInteger drawCount) {
     if (primType == MTLPrimitiveTypeTriangle) return drawCount / 3u;
@@ -5893,6 +6158,41 @@ static _Atomic unsigned long long g_self_snap_tile;
 static _Atomic unsigned long long g_self_snap_area_pm;
 static _Atomic unsigned long long g_self_snap_batched_draws;
 static _Atomic unsigned long long g_self_snap_saved_passes;
+static _Atomic unsigned long long g_p0_snap_reuse_hits;
+static _Atomic unsigned long long g_p0_snap_patch_hits;
+static _Atomic unsigned long long g_p0_snap_bypass_hits;
+
+static inline void nvmtl_enc_snap_sync_invalidate(__unsafe_unretained NVMTLRenderCommandEncoder *enc) {
+    if (!enc) return;
+    NVMTLRenderEncAux *aux = enc->_aux;
+    if (__builtin_expect(aux != nil && (aux->_snapSync.validFull || aux->_snapSync.validPartial), 0)) {
+        nvmtl_p0_snap_sync_invalidate(&aux->_snapSync);
+    }
+}
+static inline void nvmtl_enc_snap_sync_mark_rect(__unsafe_unretained NVMTLRenderCommandEncoder *enc,
+                                                 BOOL hasExactRect, nvk_copy_rect rect) {
+    if (!enc) return;
+    NVMTLRenderEncAux *aux = enc->_aux;
+    if (__builtin_expect(aux != nil && (aux->_snapSync.validFull || aux->_snapSync.validPartial), 0)) {
+        nvmtl_p0_snap_sync_mark_dirty(&aux->_snapSync, hasExactRect ? 1 : 0, rect);
+    }
+}
+static inline void nvmtl_enc_snap_sync_mark_draw(__unsafe_unretained NVMTLRenderCommandEncoder *enc) {
+    if (!enc) return;
+    NVMTLRenderEncAux *aux = enc->_aux;
+    if (__builtin_expect(aux == nil || (!aux->_snapSync.validFull && !aux->_snapSync.validPartial), 1)) return;
+    const nvmtl_render_enc_tables *tbl = enc->_tbl;
+    const uint32_t colIdx = aux->_snapSync.colIndex;
+    if (!tbl || colIdx >= NVMTL_NCOL || tbl->pass.col[colIdx] != (nvk_image *)aux->_snapSync.srcImg) {
+        nvmtl_p0_snap_sync_invalidate(&aux->_snapSync);
+        return;
+    }
+    nvk_copy_rect wr = { 0u, 0u, 0u, 0u };
+    const int ok = nvmtl_p0_compute_exact_write_rect(tbl->pass.colw[colIdx], tbl->pass.colh[colIdx],
+                                                     enc->_hasSC ? 1 : 0, enc->_sc,
+                                                     enc->_hasVP ? 1 : 0, enc->_vp, &wr);
+    nvmtl_p0_snap_sync_mark_dirty(&aux->_snapSync, ok, wr);
+}
 static void nvmtl_pso_fill_fs_tex_mask(NVMTLRenderPipelineState *pso, NVMTLRenderPipelineState *basePso, nvk_pipeline *pipe) {
     if (!pipe || pipe->fs_tex_mask_ok) return;
     NVMTLFunction *fragFn = pso ? pso->_ffn : nil;
@@ -5927,7 +6227,9 @@ static void nvmtl_pso_fill_fs_tex_mask(NVMTLRenderPipelineState *pso, NVMTLRende
     pipe->fs_tex_mask_ok = 2u;
 }
 - (uint32_t)nvmtlSelfSamplePlan:(NVMTLRenderPipelineState *)pso pipe:(nvk_pipeline *)pipe sig:(const nvk_rtsig *)sig
-                       rectsOut:(uint32_t [NVMTL_NCOL][4])rects hitMaskOut:(uint8_t *)hitMaskOut exactMaskOut:(uint32_t *)exactMaskOut {
+                       rectsOut:(uint32_t [NVMTL_NCOL][4])rects
+                 exactWriteOut:(uint32_t [NVMTL_NCOL][4])exactRects
+                     hitMaskOut:(uint8_t *)hitMaskOut exactMaskOut:(uint32_t *)exactMaskOut {
     nvmtl_render_enc_tables *tbl = _tbl;
     if (!pipe->fs_tex_mask_ok) nvmtl_pso_fill_fs_tex_mask(pso, _ps, pipe);
     const uint64_t *pm = pipe->gmask2_ok ? pipe->gmask2[1] : (pipe->gmask_ok ? pipe->gmask[1] : NULL);
@@ -5956,6 +6258,7 @@ static void nvmtl_pso_fill_fs_tex_mask(NVMTLRenderPipelineState *pso, NVMTLRende
         return 0;
     }
     memset(rects, 0, NVMTL_NCOL * 4 * sizeof(uint32_t));
+    if (exactRects) memset(exactRects, 0, NVMTL_NCOL * 4 * sizeof(uint32_t));
     for (uint32_t col = 0; col < NVMTL_NCOL; col++) {
         if (!(colMask & (1u << col))) continue;
         const uint32_t colW = tbl->pass.colw[col], colH = tbl->pass.colh[col];
@@ -5996,6 +6299,10 @@ static void nvmtl_pso_fill_fs_tex_mask(NVMTLRenderPipelineState *pso, NVMTLRende
                     if (tbl->selfSlots[idx].col == col) hitMask &= (uint8_t)~(1u << idx);
                 continue;
             }
+            if (exactRects) {
+                exactRects[col][0] = x0; exactRects[col][1] = y0;
+                exactRects[col][2] = x1 - x0; exactRects[col][3] = y1 - y0;
+            }
             x0 &= ~15u;
             y0 &= ~15u;
             x1 = (x1 + 15u) & ~15u;
@@ -6005,11 +6312,19 @@ static void nvmtl_pso_fill_fs_tex_mask(NVMTLRenderPipelineState *pso, NVMTLRende
             rects[col][0] = x0; rects[col][1] = y0; rects[col][2] = x1 - x0; rects[col][3] = y1 - y0;
         } else {
             rects[col][0] = 0; rects[col][1] = 0; rects[col][2] = colW; rects[col][3] = colH;
+            if (exactRects) {
+                exactRects[col][0] = 0; exactRects[col][1] = 0;
+                exactRects[col][2] = colW; exactRects[col][3] = colH;
+            }
         }
     }
     *hitMaskOut = hitMask;
     *exactMaskOut = exactColMask;
     return colMask;
+}
+- (uint32_t)nvmtlSelfSamplePlan:(NVMTLRenderPipelineState *)pso pipe:(nvk_pipeline *)pipe sig:(const nvk_rtsig *)sig
+                       rectsOut:(uint32_t [NVMTL_NCOL][4])rects hitMaskOut:(uint8_t *)hitMaskOut exactMaskOut:(uint32_t *)exactMaskOut {
+    return [self nvmtlSelfSamplePlan:pso pipe:pipe sig:sig rectsOut:rects exactWriteOut:NULL hitMaskOut:hitMaskOut exactMaskOut:exactMaskOut];
 }
 - (const nvk_tile_snap_draw *)nvmtlBuildTileSnapDraw:(const nvk_pipeline *)pipe colMask:(uint32_t)colMask
                                         exactColMask:(uint32_t)exactColMask outDraw:(nvk_tile_snap_draw *)outDraw {
@@ -6102,7 +6417,7 @@ static void nvmtl_pso_fill_fs_tex_mask(NVMTLRenderPipelineState *pso, NVMTLRende
     void *snapViews[NVMTL_NCOL];
     nvk_image *snapImgs[NVMTL_NCOL];
     int usedTile = 0;
-    const int copyRc = nvmtl_vk_self_copy_ex(&_cb->_c, &tbl->pass, colMask, -1, rects, tileDrawPtr, snapViews, snapImgs, &usedTile);
+    const int copyRc = nvmtl_vk_self_copy_ex2(&_cb->_c, &tbl->pass, colMask, -1, rects, tileDrawPtr, exactColMask, snapViews, snapImgs, &usedTile);
     if (!nvmtl_enc_ensure_pass_begun(self)) {
         nvlog("encoder: render pass could not BEGIN after pre-pass self-sample snapshot");
         return -1;
@@ -6133,6 +6448,16 @@ static inline BOOL nvmtl_pso_has_untracked_tex(__unsafe_unretained NVMTLRenderPi
     if (pipeState->_p.fs_bindless_tex || pipeState->_p.vs_bindless_tex) return YES;
     return NO;
 }
+static inline BOOL nvmtl_pso_has_untracked_tex_for_pass(__unsafe_unretained NVMTLRenderPipelineState *pipeState,
+                                                        const nvmtl_render_enc_tables *tbl) {
+    if (!pipeState) return NO;
+    if (pipeState->_p.fs_bindless_tex || pipeState->_p.vs_bindless_tex) return YES;
+    if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_BAR_AND_COPY) != 0u && tbl) {
+        return nvmtl_embedded_aliases_pass_col(pipeState, &tbl->pass,
+                                               tbl->vbufAt, tbl->vbufOff, tbl->fbufAt, tbl->fbufOff);
+    }
+    return nvmtl_pso_has_untracked_tex(pipeState);
+}
 static inline BOOL nvmtl_can_skip_self_snap_end_barrier(__unsafe_unretained NVMTLRenderCommandEncoder *enc,
                                                         __unsafe_unretained NVMTLRenderPipelineState *selectedPso,
                                                         uint32_t copiedColMask,
@@ -6146,8 +6471,9 @@ static inline BOOL nvmtl_can_skip_self_snap_end_barrier(__unsafe_unretained NVMT
     if (vkCmd->dyn_has_depth || enc->_passSig.has_depth || enc->_tbl->pass.ds) return NO;
     if (enc->_passSig.samples > 1u || enc->_passClientShaderWrite || enc->_passRtClientShaderWrite ||
         enc->_passHighTexSlotBound || enc->_passUsedTexResource) return NO;
-    if (nvmtl_pso_has_untracked_tex(enc->_ps) || nvmtl_pso_has_untracked_tex(selectedPso)) return NO;
     const nvmtl_render_enc_tables *tbl = enc->_tbl;
+    if (nvmtl_pso_has_untracked_tex_for_pass(enc->_ps, tbl) ||
+        nvmtl_pso_has_untracked_tex_for_pass(selectedPso, tbl)) return NO;
     uint32_t activeColMask = 0u;
     for (uint32_t colIdx = 0u; colIdx < NVMTL_NCOL; colIdx++) {
         if ((colIdx < enc->_passSig.ncol && enc->_passSig.cfmts[colIdx]) || tbl->pass.col[colIdx]) {
@@ -6180,8 +6506,8 @@ static inline BOOL nvmtl_can_skip_self_snap_end_barrier(__unsafe_unretained NVMT
     if (batchState) {
         for (uint8_t entryIdx = 0u; entryIdx < batchCount; entryIdx++) {
             const nvmtl_snap_batch_entry *batchEntry = &batchState->entries[entryIdx];
-            if (nvmtl_pso_has_untracked_tex(batchEntry->basePso) ||
-                nvmtl_pso_has_untracked_tex(batchEntry->selectedPso)) {
+            if (nvmtl_pso_has_untracked_tex_for_pass(batchEntry->basePso, tbl) ||
+                nvmtl_pso_has_untracked_tex_for_pass(batchEntry->selectedPso, tbl)) {
                 return NO;
             }
             for (uint8_t vtexPos = 0u; vtexPos < batchEntry->vtexCount; vtexPos++) {
@@ -6194,8 +6520,16 @@ static inline BOOL nvmtl_can_skip_self_snap_end_barrier(__unsafe_unretained NVMT
                 __unsafe_unretained NVMTLTexture *ftexObj = batchEntry->ftexObjs[ftexPos];
                 const uint32_t fragSlot = (uint32_t)batchEntry->ftexSlots[ftexPos];
                 if (ftexObj && nvmtl_img_matches_active_col(tbl, activeColMask, nvmtl_tex_nvi(ftexObj))) {
-                    if (!replacedFragSlots || fragSlot >= 128u ||
-                        !((replacedFragSlots[fragSlot >> 6] >> (fragSlot & 63u)) & 1ull)) {
+                    BOOL entryReplaced = NO;
+                    if (batchEntry->selfSlotCount > 0u) {
+                        for (uint8_t sp = 0u; sp < batchEntry->selfSlotCount; sp++) {
+                            if ((uint32_t)batchEntry->selfSlots[sp].slot == fragSlot) { entryReplaced = YES; break; }
+                        }
+                    } else if (replacedFragSlots && fragSlot < 128u &&
+                               ((replacedFragSlots[fragSlot >> 6] >> (fragSlot & 63u)) & 1ull)) {
+                        entryReplaced = YES;
+                    }
+                    if (!entryReplaced) {
                         return NO;
                     }
                 }
@@ -6204,14 +6538,60 @@ static inline BOOL nvmtl_can_skip_self_snap_end_barrier(__unsafe_unretained NVMT
     }
     return YES;
 }
+static BOOL nvmtl_enc_can_reuse_snap_sync_now(__unsafe_unretained NVMTLRenderCommandEncoder *enc,
+                                              __unsafe_unretained NVMTLRenderPipelineState *pso,
+                                              nvk_pipeline *pipe) {
+    if (!enc || !enc->_begun || !enc->_selfSlotN || !pso || !pipe) return NO;
+    if (!(nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DIRTY_SYNC)) return NO;
+    if (nvmtl_vk_fbfetch_is_on() || !nvmtl_vk_self_snap_is_on() || nvmtl_hz_mode() > 0) return NO;
+    NVMTLRenderEncAux *aux = enc->_aux;
+    if (!aux || (!aux->_snapSync.validFull && !aux->_snapSync.validPartial) || aux->_snapSync.dirtyOverflow) return NO;
+    nvmtl_render_enc_tables *tbl = enc->_tbl;
+    if (!tbl || tbl->pass.layers > 1u || tbl->pass.col_level[0] != 0u || tbl->pass.col_layer[0] != 0u) return NO;
+    nvk_image *snapImg = (nvk_image *)aux->_snapSync.snapImg;
+    if (!snapImg || !snapImg->img || snapImg->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return NO;
+    uint32_t rects[NVMTL_NCOL][4], exactRects[NVMTL_NCOL][4];
+    uint8_t hitMask = 0;
+    uint32_t exactColMask = 0;
+    const uint32_t colMask = [enc nvmtlSelfSamplePlan:pso pipe:pipe sig:&enc->_passSig rectsOut:rects exactWriteOut:exactRects hitMaskOut:&hitMask exactMaskOut:&exactColMask];
+    if (colMask != 1u || !hitMask) return NO;
+    const nvk_copy_rect wr = { exactRects[0][0], exactRects[0][1], exactRects[0][2], exactRects[0][3] };
+    const int hasExact = (exactColMask & 1u) ? (enc->_hasSC && wr.width > 0u && wr.height > 0u) : 0;
+    return nvmtl_p0_snap_sync_can_reuse(&aux->_snapSync, tbl->pass.col[0], 0u,
+                                        (exactColMask & 1u) ? 1 : 0, hasExact, wr) ? YES : NO;
+}
 static BOOL nvmtl_enc_self_sample_snapshot(__unsafe_unretained NVMTLRenderCommandEncoder *enc, __unsafe_unretained NVMTLRenderPipelineState *pso, nvk_pipeline *pipe) {
     if (!enc->_selfSlotN || !enc->_begun || !pipe || nvmtl_vk_fbfetch_is_on() || !nvmtl_vk_self_snap_is_on()) return YES;
     nvmtl_render_enc_tables *tbl = enc->_tbl;
     uint32_t rects[NVMTL_NCOL][4];
+    uint32_t exactRects[NVMTL_NCOL][4];
     uint8_t hitMask = 0;
     uint32_t exactColMask = 0;
-    const uint32_t colMask = [enc nvmtlSelfSamplePlan:pso pipe:pipe sig:&enc->_passSig rectsOut:rects hitMaskOut:&hitMask exactMaskOut:&exactColMask];
+    const uint32_t colMask = [enc nvmtlSelfSamplePlan:pso pipe:pipe sig:&enc->_passSig rectsOut:rects exactWriteOut:exactRects hitMaskOut:&hitMask exactMaskOut:&exactColMask];
     if (!colMask) return YES;
+    const uint32_t p0Mask = nvmtl_vk_p0_snap_mask();
+    const BOOL dirtySyncOn = (p0Mask & NVMTL_P0_SNAP_DIRTY_SYNC) != 0u && nvmtl_hz_mode() == 0 &&
+                             colMask == 1u && tbl->pass.layers <= 1u &&
+                             tbl->pass.col_level[0] == 0u && tbl->pass.col_layer[0] == 0u &&
+                             tbl->pass.col[0] != NULL && tbl->pass.col[0]->img != NULL &&
+                             tbl->pass.col[0]->samples <= 1u &&
+                             tbl->pass.colw[0] == tbl->pass.col[0]->w && tbl->pass.colh[0] == tbl->pass.col[0]->h;
+    if (dirtySyncOn && enc->_aux && (enc->_aux->_snapSync.validFull || enc->_aux->_snapSync.validPartial) && !enc->_aux->_snapSync.dirtyOverflow) {
+        nvmtl_snap_sync_state *sync = &enc->_aux->_snapSync;
+        nvk_image *snapImg = (nvk_image *)sync->snapImg;
+        const nvk_copy_rect wr = { exactRects[0][0], exactRects[0][1], exactRects[0][2], exactRects[0][3] };
+        const int hasExact = (exactColMask & 1u) ? (enc->_hasSC && wr.width > 0u && wr.height > 0u) : 0;
+        if (snapImg && snapImg->img && snapImg->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+            nvmtl_p0_snap_sync_can_reuse(sync, tbl->pass.col[0], 0u, (exactColMask & 1u) ? 1 : 0, hasExact, wr)) {
+            void *snapViews[NVMTL_NCOL] = { 0 };
+            nvk_image *snapImgs[NVMTL_NCOL] = { 0 };
+            snapViews[0] = snapImg->view;
+            snapImgs[0] = snapImg;
+            atomic_fetch_add(&g_p0_snap_reuse_hits, 1);
+            [enc nvmtlSelfSampleBind:colMask hitMask:hitMask exactColMask:exactColMask rects:rects snapViews:snapViews snapImgs:snapImgs pipe:pipe usedTile:0];
+            return YES;
+        }
+    }
     uint32_t keep = 0;
     for (uint32_t col = 0; col < enc->_passSig.ncol; col++) if (enc->_passSig.cfmts[col]) keep |= NVMTL_LOAD_COLOUR(col);
     if (enc->_passSig.has_depth) keep |= NVMTL_LOAD_DEPTH;
@@ -6231,15 +6611,72 @@ static BOOL nvmtl_enc_self_sample_snapshot(__unsafe_unretained NVMTLRenderComman
     nvmtl_vk_cmd_end_render_ex(&enc->_cb->_c, nvmtl_enc_end_render_flags(enc, skipEndBar));
     nvk_tile_snap_draw tileDraw;
     const nvk_tile_snap_draw *tileDrawPtr = [enc nvmtlBuildTileSnapDraw:pipe colMask:colMask exactColMask:exactColMask outDraw:&tileDraw];
-    void *snapViews[NVMTL_NCOL];
-    nvk_image *snapImgs[NVMTL_NCOL];
+    void *snapViews[NVMTL_NCOL] = { 0 };
+    nvk_image *snapImgs[NVMTL_NCOL] = { 0 };
     int usedTile = 0;
-    const int copyRc = nvmtl_vk_self_copy_ex(&enc->_cb->_c, &tbl->pass, colMask, wasDyn, rects, tileDrawPtr, snapViews, snapImgs, &usedTile);
+    int copyRc = -1;
+    BOOL usedUnifiedSync = NO;
+    if (dirtySyncOn && !tileDrawPtr) {
+        nvk_image *srcImg = tbl->pass.col[0];
+        const uint32_t colW = tbl->pass.colw[0], colH = tbl->pass.colh[0];
+        const uint32_t copyFmt = tbl->pass.colfmt[0] ? tbl->pass.colfmt[0] : srcImg->fmt;
+        const uint32_t copyBpp = srcImg->bpp ? srcImg->bpp : 4u;
+        nvk_image *uSnap = (copyFmt && colW && colH)
+            ? [enc nvmtlAcquireSnapImageForFormat:copyFmt bytesPerPixel:copyBpp width:colW height:colH]
+            : NULL;
+        if (uSnap) {
+            nvmtl_snap_sync_state *sync = &nvmtl_enc_aux(enc)->_snapSync;
+            if (!(exactColMask & 1u)) {
+                nvk_copy_rect patchRects[NVMTL_SNAP_DIRTY_MAX];
+                uint32_t patchCount = 0u;
+                if (sync->validFull && sync->snapImg == uSnap && sync->srcImg == srcImg &&
+                    nvmtl_p0_snap_sync_collect_patch(sync, colW, colH, patchRects, &patchCount)) {
+                    copyRc = nvmtl_vk_self_copy_regions(&enc->_cb->_c, srcImg, uSnap, patchRects, patchCount, wasDyn);
+                    if (copyRc == 0) {
+                        nvmtl_p0_snap_sync_on_patch_copy(sync);
+                        atomic_fetch_add(&g_p0_snap_patch_hits, 1);
+                        usedUnifiedSync = YES;
+                    }
+                } else {
+                    const nvk_copy_rect fullRect = { 0u, 0u, colW, colH };
+                    copyRc = nvmtl_vk_self_copy_regions(&enc->_cb->_c, srcImg, uSnap, &fullRect, 1u, wasDyn);
+                    if (copyRc == 0) {
+                        nvmtl_p0_snap_sync_on_full_copy(sync, uSnap, srcImg, 0u);
+                        usedUnifiedSync = YES;
+                    }
+                }
+            } else {
+                const nvk_copy_rect cropRect = (p0Mask & NVMTL_P0_SNAP_CAP_EXACT)
+                    ? (nvk_copy_rect){ exactRects[0][0], exactRects[0][1], exactRects[0][2], exactRects[0][3] }
+                    : (nvk_copy_rect){ rects[0][0], rects[0][1], rects[0][2], rects[0][3] };
+                if (sync->snapImg != uSnap || sync->srcImg != srcImg) {
+                    nvmtl_p0_snap_sync_invalidate(sync);
+                }
+                copyRc = nvmtl_vk_self_copy_regions(&enc->_cb->_c, srcImg, uSnap, &cropRect, 1u, wasDyn);
+                if (copyRc == 0) {
+                    if (nvmtl_hf_passopt_on()) {
+                        nvmtl_p0_snap_sync_on_crop_copy(sync, uSnap, srcImg, 0u, colW, colH, cropRect);
+                    }
+                    usedUnifiedSync = YES;
+                }
+            }
+            if (usedUnifiedSync) {
+                snapViews[0] = uSnap->view;
+                snapImgs[0] = uSnap;
+            }
+        }
+    }
+    if (!usedUnifiedSync) {
+        copyRc = nvmtl_vk_self_copy_ex2(&enc->_cb->_c, &tbl->pass, colMask, wasDyn, rects, tileDrawPtr, exactColMask, snapViews, snapImgs, &usedTile);
+    }
     if (copyRc != 0 && skipEndBar) {
         nvmtl_vk_cmd_barrier(&enc->_cb->_c);
     }
     enc->_begun = NO; tbl->pass.load |= keep; enc->_load |= keep; enc->_visPending = visibility;
+    const int hfSkipPipe = (!copyRc && nvmtl_hf_passopt_on()) ? 1 : 0;
+    if (hfSkipPipe) enc->_cb->_c.skip_pass_vpsc |= 4u;
     nvmtl_enc_ensure_pass_begun(enc);
+    if (hfSkipPipe) enc->_cb->_c.skip_pass_vpsc &= (uint8_t)~4u;
     if (!enc->_begun) { nvlog("encoder: render pass could not RESUME after self-sample snapshot"); return NO; }
     if (copyRc) { static _Atomic unsigned said; if (atomic_fetch_add(&said, 1) < 4) nvlog("encoder: self-sample snapshot failed - draw skipped"); return NO; }
     [enc nvmtlSelfSampleBind:colMask hitMask:hitMask exactColMask:exactColMask rects:rects snapViews:snapViews snapImgs:snapImgs pipe:pipe usedTile:usedTile];
@@ -6284,6 +6721,7 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     nvk_image *imgPtr = &rootTex->_i;
     const int untracked = nvmtl_hz_untracked_tex(texObj);
     if (texObj->_clientShaderWrite || texObj->_tbStorage) _passClientShaderWrite = YES;
+    if (_cb && nvmtl_tex_shared_shader_write(texObj)) _cb->_wsFinishUnsafe = YES;
     if (slotIdx >= NVMTL_NTEX_TRACK) _passHighTexSlotBound = YES;
     if (texObj->_tbView) {
         nvmtl_cb_bind_texel(_cb, imgPtr, untracked, stageSet, slotIdx, texObj->_tbView, texObj->_tbStorage);
@@ -6297,55 +6735,189 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
         nvmtl_cb_bind_storage(_cb, imgPtr, untracked, stageSet, slotIdx, texObj->_stex ? [texObj nvview] : NULL);
     }
 }
-- (void)nvmtlSaveSnapState:(nvmtl_snap_saved_state *)savedOut {
+- (void)nvmtlCaptureSnapDynState:(nvmtl_snap_dyn_state *)dynOut {
+    if (_snapBatchCount != 0u && _snapBatch && _snapBatch->curDynValid) {
+        *dynOut = _snapBatch->curDyn;
+        dynOut->hasViewport = _hasVP;
+        memcpy(dynOut->viewport, _vp, sizeof _vp);
+        dynOut->cull = _cull;
+        dynOut->dsObj = _ds;
+        dynOut->dbOn = _dbOn;
+        dynOut->dbLo = _dbLo;
+        dynOut->dbHi = _dbHi;
+        return;
+    }
+    const nvk_cmdbuf *vkCmd = &_cb->_c;
+    dynOut->hasViewport = _hasVP;
+    memcpy(dynOut->viewport, _vp, sizeof _vp);
+    dynOut->cull = _cull;
+    dynOut->hasStencilRef = _hasRef;
+    dynOut->stencilRef[0] = _hasRef ? vkCmd->st_ref[0] : 0u;
+    dynOut->stencilRef[1] = _hasRef ? vkCmd->st_ref[1] : 0u;
+    if (vkCmd->dyn_valid & NVMTL_DYN_DBIAS) {
+        dynOut->depthBias[0] = vkCmd->dyn_dbias[0];
+        dynOut->depthBias[1] = vkCmd->dyn_dbias[2];
+        dynOut->depthBias[2] = vkCmd->dyn_dbias[1];
+    } else {
+        dynOut->depthBias[0] = 0.0f; dynOut->depthBias[1] = 0.0f; dynOut->depthBias[2] = 0.0f;
+    }
+    if (vkCmd->dyn_valid & NVMTL_DYN_BLEND) {
+        memcpy(dynOut->blendColor, vkCmd->dyn_blend, sizeof dynOut->blendColor);
+    } else {
+        memset(dynOut->blendColor, 0, sizeof dynOut->blendColor);
+    }
+    dynOut->depthClip = (vkCmd->dyn_valid & NVMTL_DYN_CLIP) ? vkCmd->dyn_clip : 1u;
+    dynOut->polyLines = (vkCmd->dyn_valid & NVMTL_DYN_POLY) ? vkCmd->dyn_poly : 0u;
+    dynOut->dsObj = _ds;
+    dynOut->dbOn = _dbOn;
+    dynOut->dbLo = _dbLo;
+    dynOut->dbHi = _dbHi;
+}
+- (void)nvmtlApplySnapDynState:(const nvmtl_snap_dyn_state *)dyn {
+    nvk_cmdbuf *vkCmd = &_cb->_c;
+    if (_hasVP != dyn->hasViewport || (dyn->hasViewport && memcmp(_vp, dyn->viewport, sizeof _vp) != 0)) {
+        _hasVP = dyn->hasViewport;
+        memcpy(_vp, dyn->viewport, sizeof _vp);
+        if (_begun) {
+            if (_hasVP) {
+                nvmtl_vk_cmd_set_viewport(vkCmd, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+            } else if (_tbl) {
+                nvmtl_vk_cmd_set_viewport(vkCmd, 0.0f, 0.0f, (float)_tbl->pass.w, (float)_tbl->pass.h, 0.0f, 1.0f);
+            }
+        }
+    }
+    if (_cull != dyn->cull) {
+        _cull = dyn->cull;
+        if (_begun) nvmtl_vk_cmd_set_cull(vkCmd, _cull);
+    }
+    if (_hasRef != dyn->hasStencilRef ||
+        (dyn->hasStencilRef && (vkCmd->st_ref[0] != dyn->stencilRef[0] || vkCmd->st_ref[1] != dyn->stencilRef[1]))) {
+        _hasRef = dyn->hasStencilRef;
+        if (_hasRef) {
+            nvmtl_vk_cmd_set_stencil_ref(vkCmd, dyn->stencilRef[0], dyn->stencilRef[1]);
+        }
+    }
+    const float curBias[3] = {
+        (vkCmd->dyn_valid & NVMTL_DYN_DBIAS) ? vkCmd->dyn_dbias[0] : 0.0f,
+        (vkCmd->dyn_valid & NVMTL_DYN_DBIAS) ? vkCmd->dyn_dbias[2] : 0.0f,
+        (vkCmd->dyn_valid & NVMTL_DYN_DBIAS) ? vkCmd->dyn_dbias[1] : 0.0f
+    };
+    if (memcmp(curBias, dyn->depthBias, sizeof curBias) != 0) {
+        nvmtl_vk_cmd_set_depth_bias(vkCmd, dyn->depthBias[0], dyn->depthBias[1], dyn->depthBias[2]);
+    }
+    const float curBlend[4] = {
+        (vkCmd->dyn_valid & NVMTL_DYN_BLEND) ? vkCmd->dyn_blend[0] : 0.0f,
+        (vkCmd->dyn_valid & NVMTL_DYN_BLEND) ? vkCmd->dyn_blend[1] : 0.0f,
+        (vkCmd->dyn_valid & NVMTL_DYN_BLEND) ? vkCmd->dyn_blend[2] : 0.0f,
+        (vkCmd->dyn_valid & NVMTL_DYN_BLEND) ? vkCmd->dyn_blend[3] : 0.0f
+    };
+    if (memcmp(curBlend, dyn->blendColor, sizeof curBlend) != 0) {
+        nvmtl_vk_cmd_set_blend_color(vkCmd, dyn->blendColor);
+    }
+    const uint8_t curClip = (vkCmd->dyn_valid & NVMTL_DYN_CLIP) ? vkCmd->dyn_clip : 1u;
+    if (curClip != dyn->depthClip) {
+        (void)nvmtl_vk_cmd_set_depth_clip(vkCmd, dyn->depthClip != 0u);
+    }
+    const uint8_t curPoly = (vkCmd->dyn_valid & NVMTL_DYN_POLY) ? vkCmd->dyn_poly : 0u;
+    if (curPoly != dyn->polyLines) {
+        (void)nvmtl_vk_cmd_set_polygon_mode(vkCmd, dyn->polyLines != 0u);
+    }
+    if (_ds != dyn->dsObj || _dbOn != dyn->dbOn || _dbLo != dyn->dbLo || _dbHi != dyn->dbHi) {
+        _ds = dyn->dsObj;
+        _dbOn = dyn->dbOn;
+        _dbLo = dyn->dbLo;
+        _dbHi = dyn->dbHi;
+        [self nvmtlApplyDepthStencil];
+    }
+}
+- (void)nvmtlSyncDeferredSnapDyn {
+    if (!_snapBatch || !_snapBatch->curDynDeferred) return;
+    nvmtl_snap_dyn_state targetDyn;
+    [self nvmtlCaptureSnapDynState:&targetDyn];
+    _snapBatch->curDynDeferred = 0u;
+    if (_begun) {
+        if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+        if (_hasSC && _tbl) {
+            int32_t scX = 0, scY = 0; uint32_t scW = 0, scH = 0;
+            nvmtl_clamp_scissor(&_tbl->pass, _sc[0], _sc[1], _sc[2], _sc[3], &scX, &scY, &scW, &scH);
+            nvmtl_vk_cmd_set_scissor(&_cb->_c, scX, scY, scW, scH);
+        }
+        nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    }
+    if (targetDyn.hasStencilRef) {
+        nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, targetDyn.stencilRef[0], targetDyn.stencilRef[1]);
+    }
+    nvmtl_vk_cmd_set_depth_bias(&_cb->_c, targetDyn.depthBias[0], targetDyn.depthBias[1], targetDyn.depthBias[2]);
+    nvmtl_vk_cmd_set_blend_color(&_cb->_c, targetDyn.blendColor);
+    (void)nvmtl_vk_cmd_set_depth_clip(&_cb->_c, targetDyn.depthClip != 0u);
+    (void)nvmtl_vk_cmd_set_polygon_mode(&_cb->_c, targetDyn.polyLines != 0u);
+    [self nvmtlApplyDepthStencil];
+}
+- (void)nvmtlSaveSnapState:(nvmtl_snap_saved_state *)savedOut dirtyMask:(uint16_t)dirtyMask {
     nvmtl_render_enc_tables *tbl = _tbl;
+    savedOut->savedMask = dirtyMask;
     savedOut->basePso = _ps;
     savedOut->hasScissor = _hasSC;
     memcpy(savedOut->scissorRect, _sc, sizeof _sc);
-    savedOut->vbufBoundMask = _vbufBoundMask;
-    savedOut->fbufBoundMask = _fbufBoundMask;
-    savedOut->vbufBytesMask = _vbufBytesMask;
-    savedOut->fbufBytesMask = _fbufBytesMask;
-    uint32_t vbufBits = _vbufBoundMask;
-    while (vbufBits) {
-        const uint32_t slotIdx = (uint32_t)__builtin_ctz(vbufBits);
-        vbufBits &= vbufBits - 1u;
-        savedOut->vbufObjs[slotIdx] = tbl->vbufAt[slotIdx];
-        savedOut->vbufOffs[slotIdx] = tbl->vbufOff[slotIdx];
+    if (dirtyMask & NVMTL_SNAP_DIRTY_DYN) {
+        [self nvmtlCaptureSnapDynState:&savedOut->dyn];
     }
-    uint32_t fbufBits = _fbufBoundMask;
-    while (fbufBits) {
-        const uint32_t slotIdx = (uint32_t)__builtin_ctz(fbufBits);
-        fbufBits &= fbufBits - 1u;
-        savedOut->fbufObjs[slotIdx] = tbl->fbufAt[slotIdx];
-        savedOut->fbufOffs[slotIdx] = tbl->fbufOff[slotIdx];
-    }
-    savedOut->ftexBoundMask[0] = _ftexBoundMask[0];
-    savedOut->ftexBoundMask[1] = _ftexBoundMask[1];
-    for (uint32_t wordIdx = 0; wordIdx < 2u; wordIdx++) {
-        uint64_t ftexBits = _ftexBoundMask[wordIdx];
-        while (ftexBits) {
-            const uint32_t slotIdx = wordIdx * 64u + (uint32_t)__builtin_ctzll(ftexBits);
-            ftexBits &= ftexBits - 1ull;
-            savedOut->ftexObjs[slotIdx] = tbl->ftex[slotIdx];
+    if (dirtyMask & NVMTL_SNAP_DIRTY_VBUF) {
+        savedOut->vbufBoundMask = _vbufBoundMask;
+        savedOut->vbufBytesMask = _vbufBytesMask;
+        uint32_t vbufBits = _vbufBoundMask;
+        while (vbufBits) {
+            const uint32_t slotIdx = (uint32_t)__builtin_ctz(vbufBits);
+            vbufBits &= vbufBits - 1u;
+            savedOut->vbufObjs[slotIdx] = tbl->vbufAt[slotIdx];
+            savedOut->vbufOffs[slotIdx] = tbl->vbufOff[slotIdx];
         }
     }
-    savedOut->vtexBoundMask[0] = _vtexBoundMask[0];
-    savedOut->vtexBoundMask[1] = _vtexBoundMask[1];
-    for (uint32_t wordIdx = 0; wordIdx < 2u; wordIdx++) {
-        uint64_t vtexBits = _vtexBoundMask[wordIdx];
-        while (vtexBits) {
-            const uint32_t slotIdx = wordIdx * 64u + (uint32_t)__builtin_ctzll(vtexBits);
-            vtexBits &= vtexBits - 1ull;
-            savedOut->vtexObjs[slotIdx] = tbl->vtex[slotIdx];
+    if (dirtyMask & NVMTL_SNAP_DIRTY_FBUF) {
+        savedOut->fbufBoundMask = _fbufBoundMask;
+        savedOut->fbufBytesMask = _fbufBytesMask;
+        uint32_t fbufBits = _fbufBoundMask;
+        while (fbufBits) {
+            const uint32_t slotIdx = (uint32_t)__builtin_ctz(fbufBits);
+            fbufBits &= fbufBits - 1u;
+            savedOut->fbufObjs[slotIdx] = tbl->fbufAt[slotIdx];
+            savedOut->fbufOffs[slotIdx] = tbl->fbufOff[slotIdx];
         }
     }
-    savedOut->fsampBoundMask = _fsampBoundMask;
-    savedOut->vsampBoundMask = _vsampBoundMask;
-    savedOut->fsampClampedMask = _fsampClampedMask;
-    savedOut->vsampClampedMask = _vsampClampedMask;
-    memcpy(savedOut->fsampObjs, tbl->fsamp, sizeof tbl->fsamp);
-    memcpy(savedOut->vsampObjs, tbl->vsamp, sizeof tbl->vsamp);
+    if (dirtyMask & NVMTL_SNAP_DIRTY_FTEX) {
+        savedOut->ftexBoundMask[0] = _ftexBoundMask[0];
+        savedOut->ftexBoundMask[1] = _ftexBoundMask[1];
+        for (uint32_t wordIdx = 0; wordIdx < 2u; wordIdx++) {
+            uint64_t ftexBits = _ftexBoundMask[wordIdx];
+            while (ftexBits) {
+                const uint32_t slotIdx = wordIdx * 64u + (uint32_t)__builtin_ctzll(ftexBits);
+                ftexBits &= ftexBits - 1ull;
+                savedOut->ftexObjs[slotIdx] = tbl->ftex[slotIdx];
+            }
+        }
+    }
+    if (dirtyMask & NVMTL_SNAP_DIRTY_VTEX) {
+        savedOut->vtexBoundMask[0] = _vtexBoundMask[0];
+        savedOut->vtexBoundMask[1] = _vtexBoundMask[1];
+        for (uint32_t wordIdx = 0; wordIdx < 2u; wordIdx++) {
+            uint64_t vtexBits = _vtexBoundMask[wordIdx];
+            while (vtexBits) {
+                const uint32_t slotIdx = wordIdx * 64u + (uint32_t)__builtin_ctzll(vtexBits);
+                vtexBits &= vtexBits - 1ull;
+                savedOut->vtexObjs[slotIdx] = tbl->vtex[slotIdx];
+            }
+        }
+    }
+    if (dirtyMask & NVMTL_SNAP_DIRTY_FSAMP) {
+        savedOut->fsampBoundMask = _fsampBoundMask;
+        savedOut->fsampClampedMask = _fsampClampedMask;
+        memcpy(savedOut->fsampObjs, tbl->fsamp, sizeof tbl->fsamp);
+    }
+    if (dirtyMask & NVMTL_SNAP_DIRTY_VSAMP) {
+        savedOut->vsampBoundMask = _vsampBoundMask;
+        savedOut->vsampClampedMask = _vsampClampedMask;
+        memcpy(savedOut->vsampObjs, tbl->vsamp, sizeof tbl->vsamp);
+    }
     savedOut->selfSlotCount = _selfSlotN;
     if (_selfSlotN) {
         memcpy(savedOut->selfSlots, tbl->selfSlots, (size_t)_selfSlotN * sizeof(tbl->selfSlots[0]));
@@ -6435,10 +7007,15 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
         nvmtl_clamp_scissor(&tbl->pass, _sc[0], _sc[1], _sc[2], _sc[3], &scX, &scY, &scW, &scH);
         nvmtl_vk_cmd_set_scissor(&_cb->_c, scX, scY, scW, scH);
     }
+    if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+        [self nvmtlApplySnapDynState:&entryObj->dyn];
+    }
     _ps = entryObj->basePso;
 }
 - (void)nvmtlRestoreSnapSavedState:(const nvmtl_snap_saved_state *)savedState {
     nvmtl_render_enc_tables *tbl = _tbl;
+    const uint16_t sm = savedState->savedMask;
+    if (sm & NVMTL_SNAP_DIRTY_VBUF) {
     uint32_t vbufBits = savedState->vbufBoundMask;
     while (vbufBits) {
         const uint32_t slotIdx = (uint32_t)__builtin_ctz(vbufBits);
@@ -6464,6 +7041,8 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     }
     _vbufBoundMask = savedState->vbufBoundMask;
     _vbufBytesMask = savedState->vbufBytesMask;
+    }
+    if (sm & NVMTL_SNAP_DIRTY_FBUF) {
     uint32_t fbufBits = savedState->fbufBoundMask;
     while (fbufBits) {
         const uint32_t slotIdx = (uint32_t)__builtin_ctz(fbufBits);
@@ -6489,6 +7068,8 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     }
     _fbufBoundMask = savedState->fbufBoundMask;
     _fbufBytesMask = savedState->fbufBytesMask;
+    }
+    if (sm & NVMTL_SNAP_DIRTY_FTEX) {
     for (uint32_t wordIdx = 0; wordIdx < 2u; wordIdx++) {
         uint64_t ftexBits = savedState->ftexBoundMask[wordIdx];
         while (ftexBits) {
@@ -6510,6 +7091,8 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     }
     _ftexBoundMask[0] = savedState->ftexBoundMask[0];
     _ftexBoundMask[1] = savedState->ftexBoundMask[1];
+    }
+    if (sm & NVMTL_SNAP_DIRTY_VTEX) {
     for (uint32_t wordIdx = 0; wordIdx < 2u; wordIdx++) {
         uint64_t vtexBits = savedState->vtexBoundMask[wordIdx];
         while (vtexBits) {
@@ -6531,6 +7114,8 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     }
     _vtexBoundMask[0] = savedState->vtexBoundMask[0];
     _vtexBoundMask[1] = savedState->vtexBoundMask[1];
+    }
+    if (sm & NVMTL_SNAP_DIRTY_FSAMP) {
     for (uint32_t slotIdx = 0; slotIdx < NVMTL_NSAMP_TRACK; slotIdx++) {
         __unsafe_unretained NVMTLSamplerState *sampObj = savedState->fsampObjs[slotIdx];
         if (tbl->fsamp[slotIdx] != sampObj) {
@@ -6541,6 +7126,8 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     }
     _fsampBoundMask = savedState->fsampBoundMask;
     _fsampClampedMask = savedState->fsampClampedMask;
+    }
+    if (sm & NVMTL_SNAP_DIRTY_VSAMP) {
     for (uint32_t slotIdx = 0; slotIdx < NVMTL_NSAMP_TRACK; slotIdx++) {
         __unsafe_unretained NVMTLSamplerState *sampObj = savedState->vsampObjs[slotIdx];
         if (tbl->vsamp[slotIdx] != sampObj) {
@@ -6551,6 +7138,7 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     }
     _vsampBoundMask = savedState->vsampBoundMask;
     _vsampClampedMask = savedState->vsampClampedMask;
+    }
     _selfSlotN = savedState->selfSlotCount;
     if (_selfSlotN) {
         memcpy(tbl->selfSlots, savedState->selfSlots, (size_t)_selfSlotN * sizeof(tbl->selfSlots[0]));
@@ -6558,12 +7146,17 @@ static void nvmtl_enc_self_sample_restore(__unsafe_unretained NVMTLRenderCommand
     _selfSwappedAny = NO;
     _hasSC = savedState->hasScissor;
     memcpy(_sc, savedState->scissorRect, sizeof _sc);
-    if (_begun && _hasSC) {
+    if (_begun) {
         [self nvmtlShadowRect];
-        int32_t scX = 0, scY = 0;
-        uint32_t scW = 0, scH = 0;
-        nvmtl_clamp_scissor(&tbl->pass, _sc[0], _sc[1], _sc[2], _sc[3], &scX, &scY, &scW, &scH);
-        nvmtl_vk_cmd_set_scissor(&_cb->_c, scX, scY, scW, scH);
+        if (_hasSC) {
+            int32_t scX = 0, scY = 0;
+            uint32_t scW = 0, scH = 0;
+            nvmtl_clamp_scissor(&tbl->pass, _sc[0], _sc[1], _sc[2], _sc[3], &scX, &scY, &scW, &scH);
+            nvmtl_vk_cmd_set_scissor(&_cb->_c, scX, scY, scW, scH);
+        }
+    }
+    if (sm & NVMTL_SNAP_DIRTY_DYN) {
+        [self nvmtlApplySnapDynState:&savedState->dyn];
     }
     _ps = savedState->basePso;
     if (_ps && nvmtl_hz_mode()) {
@@ -6579,28 +7172,89 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
     struct nvmtl_snap_batch_state *batchState = enc->_snapBatch;
     const uint8_t batchCount = enc->_snapBatchCount;
     const BOOL stateDirty = enc->_snapBatchStateDirty;
+    const uint32_t p0Mask = nvmtl_vk_p0_snap_mask();
+    const uint16_t rawDirtyMask = enc->_snapBatchDirtyMask;
+    const uint16_t effDirtyMask = (p0Mask & NVMTL_P0_SNAP_BAR_AND_COPY)
+        ? (uint16_t)(rawDirtyMask | NVMTL_SNAP_DIRTY_PSO | NVMTL_SNAP_DIRTY_SCISSOR | NVMTL_SNAP_DIRTY_SELF)
+        : (uint16_t)NVMTL_SNAP_DIRTY_ALL;
     enc->_snapBatchCount = 0;
     enc->_snapBatchStateDirty = NO;
+    enc->_snapBatchDirtyMask = 0u;
     enc->_flushingSnapBatch = YES;
+    const uint8_t hadDeferredDyn = batchState->curDynDeferred;
     if (batchCount == 1u) {
         const nvmtl_snap_batch_entry *singleEntry = &batchState->entries[0];
-        if (stateDirty) {
-            if (restoreState) [enc nvmtlSaveSnapState:&batchState->savedState];
+        if (stateDirty || hadDeferredDyn) {
+            if (restoreState) {
+                batchState->curDynValid = hadDeferredDyn ? 1u : batchState->curDynValid;
+                [enc nvmtlSaveSnapState:&batchState->savedState dirtyMask:(uint16_t)(effDirtyMask | (hadDeferredDyn ? NVMTL_SNAP_DIRTY_DYN : 0u))];
+            }
+            batchState->curDynValid = 0u;
+            batchState->curDynDeferred = 0u;
             [enc nvmtlApplySnapEntry:singleEntry skipFragTexMask:NULL];
-            enc->_selfSlotN = batchState->slotCount;
-            if (enc->_selfSlotN) {
-                memcpy(tbl->selfSlots, batchState->slots, (size_t)enc->_selfSlotN * sizeof(tbl->selfSlots[0]));
+            if (singleEntry->selfSlotCount > 0u) {
+                enc->_selfSlotN = singleEntry->selfSlotCount;
+                memcpy(tbl->selfSlots, singleEntry->selfSlots, (size_t)enc->_selfSlotN * sizeof(tbl->selfSlots[0]));
+            } else {
+                enc->_selfSlotN = batchState->slotCount;
+                if (enc->_selfSlotN) {
+                    memcpy(tbl->selfSlots, batchState->slots, (size_t)enc->_selfSlotN * sizeof(tbl->selfSlots[0]));
+                }
             }
             enc->_selfSwappedAny = NO;
-        }
-        if (singleEntry->indexed) {
-            nvmtl_enc_draw_indexed(enc, singleEntry->primType, singleEntry->drawCount, singleEntry->indexType,
-                                   singleEntry->indexBuf, singleEntry->indexOff, 1, singleEntry->baseVertex, 0);
         } else {
-            nvmtl_enc_draw_primitives(enc, singleEntry->primType, singleEntry->vertexStart, singleEntry->drawCount, 1, 0);
+            batchState->curDynValid = 0u;
+            batchState->curDynDeferred = 0u;
+        }
+        if (nvmtl_hf_passopt_on() && enc->_ps && (!singleEntry->indexed || (singleEntry->indexBuf && singleEntry->indexBuf->_b.buf))) {
+            if (singleEntry->indexed) {
+                if (nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(singleEntry->indexBuf))
+                    nvmtl_hz_declare_buffer(&enc->_cb->_c, &singleEntry->indexBuf->_b, 0, 1);
+                if (enc->_selfSlotN != 0 && singleEntry->primType == MTLPrimitiveTypeTriangle &&
+                    singleEntry->drawCount >= 3 && singleEntry->drawCount <= 96 && (singleEntry->drawCount % 3) == 0 &&
+                    singleEntry->baseVertex >= 0 && singleEntry->baseVertex <= INT32_MAX &&
+                    (singleEntry->indexType == MTLIndexTypeUInt16 || singleEntry->indexType == MTLIndexTypeUInt32)) {
+                    memset(&tbl->pendingTileDraw, 0, sizeof tbl->pendingTileDraw);
+                    tbl->pendingTileDraw.ibuf = &singleEntry->indexBuf->_b;
+                    tbl->pendingTileDraw.ibuf_off = (size_t)singleEntry->indexOff;
+                    tbl->pendingTileDraw.idx_mode = (singleEntry->indexType == MTLIndexTypeUInt32) ? 2u : 1u;
+                    tbl->pendingTileDraw.tri_count = (uint32_t)(singleEntry->drawCount / 3u);
+                    tbl->pendingTileDraw.vtx_off = (uint32_t)(int32_t)singleEntry->baseVertex;
+                    enc->_hasPendingTileDraw = YES;
+                }
+            } else if (enc->_selfSlotN != 0 && singleEntry->primType == MTLPrimitiveTypeTriangle &&
+                       singleEntry->drawCount >= 3 && singleEntry->drawCount <= 96 && (singleEntry->drawCount % 3) == 0 &&
+                       singleEntry->vertexStart <= (NSUInteger)INT32_MAX) {
+                memset(&tbl->pendingTileDraw, 0, sizeof tbl->pendingTileDraw);
+                tbl->pendingTileDraw.idx_mode = 0u;
+                tbl->pendingTileDraw.tri_count = (uint32_t)(singleEntry->drawCount / 3u);
+                tbl->pendingTileDraw.vtx_off = (uint32_t)singleEntry->vertexStart;
+                enc->_hasPendingTileDraw = YES;
+            }
+            const BOOL boundPipe = nvmtl_enc_bind_sampler_pipeline(enc);
+            enc->_hasPendingTileDraw = NO;
+            if (boundPipe && !nvmtl_vk_cmd_set_topology(&enc->_cb->_c, (unsigned)singleEntry->primType) && !nvmtl_enc_vertex_inputs(enc)) {
+                if (singleEntry->indexed) {
+                    nvmtl_vk_cmd_draw_indexed(&enc->_cb->_c, &singleEntry->indexBuf->_b, singleEntry->indexOff,
+                                              (uint32_t)singleEntry->drawCount, singleEntry->indexType == MTLIndexTypeUInt32,
+                                              1u, (int32_t)singleEntry->baseVertex, 0u);
+                } else {
+                    nvmtl_vk_cmd_draw(&enc->_cb->_c, (uint32_t)singleEntry->vertexStart,
+                                      (uint32_t)singleEntry->drawCount, 1u, 0u);
+                }
+            }
+            if (__builtin_expect(enc->_selfSwappedAny, 0)) nvmtl_enc_self_sample_restore(enc);
+            nvmtl_enc_snap_sync_mark_draw(enc);
+        } else {
+            if (singleEntry->indexed) {
+                nvmtl_enc_draw_indexed(enc, singleEntry->primType, singleEntry->drawCount, singleEntry->indexType,
+                                       singleEntry->indexBuf, singleEntry->indexOff, 1, singleEntry->baseVertex, 0);
+            } else {
+                nvmtl_enc_draw_primitives(enc, singleEntry->primType, singleEntry->vertexStart, singleEntry->drawCount, 1, 0);
+            }
         }
         enc->_flushingSnapBatch = NO;
-        if (stateDirty && restoreState) {
+        if ((stateDirty || hadDeferredDyn) && restoreState) {
             [enc nvmtlRestoreSnapSavedState:&batchState->savedState];
         }
         if (emitBarrier && pendingBarrier) {
@@ -6609,7 +7263,11 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         }
         return;
     }
-    if (restoreState) [enc nvmtlSaveSnapState:&batchState->savedState];
+    if (restoreState) {
+        [enc nvmtlSaveSnapState:&batchState->savedState dirtyMask:(uint16_t)(effDirtyMask | (hadDeferredDyn ? NVMTL_SNAP_DIRTY_DYN : 0u))];
+    }
+    batchState->curDynValid = 0u;
+    batchState->curDynDeferred = 0u;
     const uint32_t colIndex = batchState->colIndex;
     nvk_image *srcImg = tbl->pass.col[colIndex];
     const uint32_t colWidth = tbl->pass.colw[colIndex];
@@ -6623,9 +7281,14 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         for (uint8_t entryIdx = 0; entryIdx < batchCount; entryIdx++) {
             const nvmtl_snap_batch_entry *fallbackEntry = &batchState->entries[entryIdx];
             [enc nvmtlApplySnapEntry:fallbackEntry skipFragTexMask:NULL];
-            enc->_selfSlotN = batchState->slotCount;
-            if (enc->_selfSlotN) {
-                memcpy(tbl->selfSlots, batchState->slots, (size_t)enc->_selfSlotN * sizeof(tbl->selfSlots[0]));
+            if (fallbackEntry->selfSlotCount > 0u) {
+                enc->_selfSlotN = fallbackEntry->selfSlotCount;
+                memcpy(tbl->selfSlots, fallbackEntry->selfSlots, (size_t)enc->_selfSlotN * sizeof(tbl->selfSlots[0]));
+            } else {
+                enc->_selfSlotN = batchState->slotCount;
+                if (enc->_selfSlotN) {
+                    memcpy(tbl->selfSlots, batchState->slots, (size_t)enc->_selfSlotN * sizeof(tbl->selfSlots[0]));
+                }
             }
             enc->_selfSwappedAny = NO;
             if (fallbackEntry->indexed) {
@@ -6649,7 +7312,11 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
     }
     const uint64_t mergeMaxArea = nvmtl_snap_batch_max_area();
     const uint32_t copyRectCount = nvmtl_merge_copy_rects(
-        copyRects, (uint32_t)batchCount, mergeMaxArea ? mergeMaxArea : NVMTL_SNAP_BATCH_MAX_TOTAL_AREA);
+        copyRects, (uint32_t)batchCount, mergeMaxArea ? mergeMaxArea : nvmtl_snap_batch_max_total_area());
+    if (enc->_aux && enc->_aux->_snapSync.validFull &&
+        (enc->_aux->_snapSync.snapImg != snapImg || enc->_aux->_snapSync.srcImg != srcImg)) {
+        nvmtl_p0_snap_sync_invalidate(&enc->_aux->_snapSync);
+    }
     int copyRc = 0;
     if (!enc->_begun) {
         copyRc = nvmtl_vk_self_copy_regions(&enc->_cb->_c, srcImg, snapImg, copyRects, copyRectCount, -1);
@@ -6684,10 +7351,15 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
             copyRects[0].origin_x < snapImg->w && copyRects[0].origin_y < snapImg->h &&
             copyRects[0].width > 0u && copyRects[0].height > 0u;
         uint64_t replacedFragSlots[2] = { 0ull, 0ull };
-        for (uint8_t slotPos = 0u; slotPos < batchState->slotCount; slotPos++) {
-            const uint32_t fragSlot = (uint32_t)batchState->slots[slotPos].slot;
-            if (fragSlot < 128u) {
-                replacedFragSlots[fragSlot >> 6] |= (1ull << (fragSlot & 63u));
+        for (uint8_t eIdx = 0u; eIdx < batchCount; eIdx++) {
+            const nvmtl_snap_batch_entry *be = &batchState->entries[eIdx];
+            const uint8_t sc = be->selfSlotCount ? be->selfSlotCount : batchState->slotCount;
+            const nvmtl_self_slot *ss = be->selfSlotCount ? be->selfSlots : batchState->slots;
+            for (uint8_t slotPos = 0u; slotPos < sc; slotPos++) {
+                const uint32_t fragSlot = (uint32_t)ss[slotPos].slot;
+                if (fragSlot < 128u) {
+                    replacedFragSlots[fragSlot >> 6] |= (1ull << (fragSlot & 63u));
+                }
             }
         }
         const BOOL skipEndBar = hasValidRect &&
@@ -6704,9 +7376,10 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         enc->_ps = batchState->entries[0].basePso;
         memcpy(enc->_sc, batchState->entries[0].scissorRect, sizeof enc->_sc);
         enc->_hasSC = YES;
-        if (!copyRc) enc->_cb->_c.skip_pass_vpsc |= 4u;
+        const uint8_t skipVpscBits = (!copyRc ? 4u : 0u) | ((p0Mask & NVMTL_P0_SNAP_BAR_AND_COPY) ? (1u | 2u) : 0u);
+        enc->_cb->_c.skip_pass_vpsc |= skipVpscBits;
         (void)nvmtl_enc_ensure_pass_begun(enc);
-        enc->_cb->_c.skip_pass_vpsc &= (uint8_t)~4u;
+        enc->_cb->_c.skip_pass_vpsc &= (uint8_t)~skipVpscBits;
         if (!enc->_begun) {
             nvlog("encoder: render pass could not RESUME after batched self-sample snapshot");
             enc->_flushingSnapBatch = NO;
@@ -6731,17 +7404,6 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         }
         return;
     }
-    uint64_t batchSelfSlotMask[2] = { 0ull, 0ull };
-    for (uint8_t slotPos = 0; slotPos < batchState->slotCount; slotPos++) {
-        const nvmtl_self_slot *slotInfo = &batchState->slots[slotPos];
-        void *bindView = nvmtl_vk_self_copy_view(&enc->_cb->_c, snapImg, slotInfo->viewVkFmt, slotInfo->viewAlphaOnly);
-        if (!bindView) bindView = snapImg->view;
-        if (bindView) {
-            nvmtl_hz_bind_texture_slot(&enc->_cb->_c, snapImg, slotInfo->untracked, NVMTL_SET_FRAGMENT, (uint32_t)slotInfo->slot, bindView, 0);
-            const uint32_t fragSlot = (uint32_t)slotInfo->slot;
-            batchSelfSlotMask[fragSlot >> 6] |= (1ull << (fragSlot & 63u));
-        }
-    }
     uint64_t totalCopyPx = 0;
     for (uint32_t rectIdx = 0u; rectIdx < copyRectCount; rectIdx++) {
         totalCopyPx += (uint64_t)copyRects[rectIdx].width * (uint64_t)copyRects[rectIdx].height;
@@ -6765,9 +7427,40 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
               firstSelPso ? (unsigned)firstSelPso->_p.fs_tex_spv_ok : 0u,
               firstBasePso && firstBasePso->_fname ? firstBasePso->_fname.UTF8String : "?");
     }
+    nvmtl_self_slot touchedSlots[16];
+    __unsafe_unretained NVMTLTexture *touchedOrigFtex[16];
+    uint8_t touchedCount = 0u;
+    uint64_t touchedMask[2] = { 0ull, 0ull };
     for (uint8_t entryIdx = 0; entryIdx < batchCount; entryIdx++) {
         const nvmtl_snap_batch_entry *replayEntry = &batchState->entries[entryIdx];
-        [enc nvmtlApplySnapEntry:replayEntry skipFragTexMask:batchSelfSlotMask];
+        const uint8_t entrySlotCount = replayEntry->selfSlotCount ? replayEntry->selfSlotCount : batchState->slotCount;
+        const nvmtl_self_slot *entrySlots = replayEntry->selfSlotCount ? replayEntry->selfSlots : batchState->slots;
+        uint64_t entrySelfSlotMask[2] = { 0ull, 0ull };
+        for (uint8_t slotPos = 0u; slotPos < entrySlotCount; slotPos++) {
+            const uint32_t fragSlot = (uint32_t)entrySlots[slotPos].slot;
+            if (fragSlot < 128u) {
+                entrySelfSlotMask[fragSlot >> 6] |= (1ull << (fragSlot & 63u));
+            }
+        }
+        [enc nvmtlApplySnapEntry:replayEntry skipFragTexMask:entrySelfSlotMask];
+        for (uint8_t slotPos = 0u; slotPos < entrySlotCount; slotPos++) {
+            const nvmtl_self_slot *slotInfo = &entrySlots[slotPos];
+            const uint32_t fragSlot = (uint32_t)slotInfo->slot;
+            void *bindView = nvmtl_vk_self_copy_view(&enc->_cb->_c, snapImg, slotInfo->viewVkFmt, slotInfo->viewAlphaOnly);
+            if (!bindView) bindView = snapImg->view;
+            if (bindView && fragSlot < NVMTL_NTEX_TRACK) {
+                if (!((touchedMask[fragSlot >> 6] >> (fragSlot & 63u)) & 1ull)) {
+                    touchedMask[fragSlot >> 6] |= (1ull << (fragSlot & 63u));
+                    if (touchedCount < 16u) {
+                        touchedSlots[touchedCount] = *slotInfo;
+                        touchedOrigFtex[touchedCount] = tbl->ftex[fragSlot];
+                        touchedCount++;
+                    }
+                }
+                nvmtl_hz_bind_texture_slot(&enc->_cb->_c, snapImg, slotInfo->untracked, NVMTL_SET_FRAGMENT, fragSlot, bindView, 0);
+                tbl->ftex[fragSlot] = nil;
+            }
+        }
         __unsafe_unretained NVMTLRenderPipelineState *basePso = replayEntry->basePso;
         __unsafe_unretained NVMTLRenderPipelineState *selectedPso = replayEntry->selectedPso;
         if (nvmtl_hz_mode()) {
@@ -6786,7 +7479,10 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         if (enc->_cb->_c.pt_open && enc->_cb->_c.pt_pool) [enc nvmtlPtNotePipeline:selectedPso];
         nvmtl_bind_embedded_render_fast(enc->_cb, basePso, tbl->vbufAt, tbl->vbufOff, tbl->fbufAt, tbl->fbufOff);
         if (__builtin_expect(basePso != nil && (basePso->_embStageFlags & (NVMTL_EMB_FLAG_VERT_EMBED | NVMTL_EMB_FLAG_FRAG_EMBED)) != 0u, 0)) {
-            enc->_passUsedTexResource = YES;
+            if (!(p0Mask & NVMTL_P0_SNAP_BAR_AND_COPY) ||
+                nvmtl_embedded_aliases_pass_col(basePso, &tbl->pass, tbl->vbufAt, tbl->vbufOff, tbl->fbufAt, tbl->fbufOff)) {
+                enc->_passUsedTexResource = YES;
+            }
         }
         nvmtl_vk_cmd_bind_set(&enc->_cb->_c, &selectedPso->_p);
         if (!nvmtl_vk_cmd_set_topology(&enc->_cb->_c, (unsigned)replayEntry->primType) && !nvmtl_enc_vertex_inputs(enc)) {
@@ -6798,15 +7494,20 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
                 nvmtl_vk_cmd_draw(&enc->_cb->_c, (uint32_t)replayEntry->vertexStart, (uint32_t)replayEntry->drawCount, 1u, 0u);
             }
         }
+        nvmtl_enc_snap_sync_mark_rect(enc, YES, replayEntry->writeRect);
     }
-    for (uint8_t slotPos = 0; slotPos < batchState->slotCount; slotPos++) {
-        const nvmtl_self_slot *slotInfo = &batchState->slots[slotPos];
+    const BOOL ftexSaved = restoreState && ((batchState->savedState.savedMask & NVMTL_SNAP_DIRTY_FTEX) != 0u);
+    for (uint8_t slotPos = 0u; slotPos < touchedCount; slotPos++) {
+        const nvmtl_self_slot *slotInfo = &touchedSlots[slotPos];
         const uint32_t fragSlot = (uint32_t)slotInfo->slot;
         if (fragSlot < NVMTL_NTEX_TRACK) {
             tbl->ftex[fragSlot] = nil;
-            if (!restoreState || !((batchState->savedState.ftexBoundMask[fragSlot >> 6] >> (fragSlot & 63u)) & 1ull)) {
+            if (!ftexSaved || !((batchState->savedState.ftexBoundMask[fragSlot >> 6] >> (fragSlot & 63u)) & 1ull)) {
                 nvmtl_hz_bind_texture_slot(&enc->_cb->_c, slotInfo->img, slotInfo->untracked, NVMTL_SET_FRAGMENT,
                                            fragSlot, slotInfo->origView, slotInfo->origCachedSlot);
+                if (restoreState && !ftexSaved) {
+                    tbl->ftex[fragSlot] = touchedOrigFtex[slotPos];
+                }
             }
         }
     }
@@ -6837,11 +7538,14 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
     if (_ps->_p.view_mask || _ps->_p.tess || _ps->_p.fetch_copy || _ps->_p.fetch_mask || _ps->_p.skip_draws) return NO;
     const uint64_t maxBatchArea = nvmtl_snap_batch_max_area();
     if (maxBatchArea == 0ull) return NO;
+    const uint32_t p0Mask = nvmtl_vk_p0_snap_mask();
+    const BOOL p0CapExact = (p0Mask & NVMTL_P0_SNAP_CAP_EXACT) != 0u;
     const NSUInteger triCount = nvmtl_snap_tri_count(primType, drawCount);
-    const uint64_t drawMaxArea = (triCount > 2u && NVMTL_SNAP_BATCH_SPARSE_MAX_AREA < maxBatchArea)
-        ? NVMTL_SNAP_BATCH_SPARSE_MAX_AREA
+    const uint64_t sparseAreaCap = nvmtl_snap_batch_sparse_max_area();
+    uint64_t drawMaxArea = (triCount > 2u && sparseAreaCap < maxBatchArea)
+        ? sparseAreaCap
         : maxBatchArea;
-    if (_selfSlotN == 1u && !_hasVP) {
+    if (!p0CapExact && _selfSlotN == 1u && !_hasVP) {
         const uint8_t attCol = tbl->selfSlots[0].col;
         if (attCol < NVMTL_NCOL && tbl->pass.colw[attCol] && tbl->pass.colh[attCol]) {
             const uint32_t boundW = tbl->pass.colw[attCol];
@@ -6869,6 +7573,9 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         }
     }
     if (selectedPso->_p.view_mask || selectedPso->_p.tess || selectedPso->_p.fetch_copy || selectedPso->_p.fetch_mask || selectedPso->_p.skip_draws) return NO;
+    if (p0CapExact && !selectedPso->_p.vs_tile_ok) {
+        drawMaxArea = maxBatchArea;
+    }
     if (_begun && !nvmtl_vk_pipeline_compatible(&_passSig, &selectedPso->_p)) return NO;
     nvk_rtsig planSig;
     if (_begun) {
@@ -6878,9 +7585,10 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         nvmtl_vk_pipeline_sig(&selectedPso->_p, &planSig);
     }
     uint32_t planRects[NVMTL_NCOL][4];
+    uint32_t exactPlanRects[NVMTL_NCOL][4];
     uint8_t hitMask = 0;
     uint32_t exactColMask = 0;
-    const uint32_t colMask = [self nvmtlSelfSamplePlan:selectedPso pipe:&selectedPso->_p sig:&planSig rectsOut:planRects hitMaskOut:&hitMask exactMaskOut:&exactColMask];
+    const uint32_t colMask = [self nvmtlSelfSamplePlan:selectedPso pipe:&selectedPso->_p sig:&planSig rectsOut:planRects exactWriteOut:exactPlanRects hitMaskOut:&hitMask exactMaskOut:&exactColMask];
     if (__builtin_popcount(colMask) != 1 || !hitMask) return NO;
     const uint32_t singleCol = (uint32_t)__builtin_ctz(colMask);
     if (singleCol >= NVMTL_NCOL || !(exactColMask & (1u << singleCol))) return NO;
@@ -6888,7 +7596,10 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
     nvk_image *srcImg = tbl->pass.col[singleCol];
     if (!srcImg || !srcImg->img || srcImg->samples > 1u || tbl->pass.col_level[singleCol] != 0u || tbl->pass.col_layer[singleCol] != 0u) return NO;
     if (!tbl->pass.colw[singleCol] || !tbl->pass.colh[singleCol] || tbl->pass.colw[singleCol] != srcImg->w || tbl->pass.colh[singleCol] != srcImg->h) return NO;
-    const nvk_copy_rect copyRect = { planRects[singleCol][0], planRects[singleCol][1], planRects[singleCol][2], planRects[singleCol][3] };
+    const nvk_copy_rect writeRect = { exactPlanRects[singleCol][0], exactPlanRects[singleCol][1], exactPlanRects[singleCol][2], exactPlanRects[singleCol][3] };
+    const nvk_copy_rect copyRect = p0CapExact
+        ? writeRect
+        : (nvk_copy_rect){ planRects[singleCol][0], planRects[singleCol][1], planRects[singleCol][2], planRects[singleCol][3] };
     const uint64_t rectArea = (uint64_t)copyRect.width * (uint64_t)copyRect.height;
     if (rectArea == 0ull || rectArea > drawMaxArea) return NO;
     const uint32_t ftexBoundCount = (uint32_t)(__builtin_popcountll(_ftexBoundMask[0]) + __builtin_popcountll(_ftexBoundMask[1]));
@@ -6903,20 +7614,24 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         matchedSlots[matchedCount].swapped = 0;
         matchedCount++;
     }
-    if (!matchedCount) return NO;
+    if (!matchedCount || (p0CapExact && matchedCount > 4u)) return NO;
     if (!_snapBatch) {
         _snapBatch = nvmtl_cb_borrow_snap_batch(_cb);
         if (!_snapBatch) return NO;
     }
     struct nvmtl_snap_batch_state *batchState = _snapBatch;
+    const uint8_t effBatchCap = p0CapExact ? (uint8_t)NVMTL_SNAP_BATCH_MAX : 32u;
+    const uint64_t effTotalArea = nvmtl_snap_batch_max_total_area();
     if (_snapBatchCount > 0u) {
-        BOOL needFlush = (_snapBatchCount >= NVMTL_SNAP_BATCH_MAX) ||
-                         (batchState->totalArea + rectArea > NVMTL_SNAP_BATCH_MAX_TOTAL_AREA) ||
+        BOOL needFlush = (_snapBatchCount >= effBatchCap) ||
+                         (batchState->totalArea + rectArea > effTotalArea) ||
                          (batchState->colIndex != singleCol) ||
                          (batchState->srcImg != srcImg) ||
-                         (batchState->slotCount != matchedCount) ||
                          !nvmtl_vk_pipeline_compatible(&batchState->passSig, &selectedPso->_p);
-        if (!needFlush) {
+        if (!needFlush && !p0CapExact) {
+            if (batchState->slotCount != matchedCount) {
+                needFlush = YES;
+            } else {
             for (uint8_t slotPos = 0; slotPos < matchedCount; slotPos++) {
                 const nvmtl_self_slot *curSlot = &matchedSlots[slotPos];
                 const nvmtl_self_slot *batchSlot = &batchState->slots[slotPos];
@@ -6928,10 +7643,14 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
                     break;
                 }
             }
+            }
         }
         if (!needFlush) {
             for (uint8_t entryIdx = 0; entryIdx < _snapBatchCount; entryIdx++) {
-                if (!nvmtl_copy_rects_disjoint(batchState->entries[entryIdx].copyRect, copyRect)) {
+                const BOOL disjoint = p0CapExact
+                    ? (nvmtl_p0_rects_disjoint(batchState->entries[entryIdx].writeRect, writeRect) != 0)
+                    : nvmtl_copy_rects_disjoint(batchState->entries[entryIdx].copyRect, copyRect);
+                if (!disjoint) {
                     needFlush = YES;
                     break;
                 }
@@ -6958,12 +7677,25 @@ static void nvmtl_enc_flush_snap_batch_full(__unsafe_unretained NVMTLRenderComma
         batchState->totalArea = 0ull;
         batchState->slotCount = matchedCount;
         memcpy(batchState->slots, matchedSlots, (size_t)matchedCount * sizeof(matchedSlots[0]));
+        batchState->curDynValid = 0u;
+        batchState->curDynDeferred = 0u;
+        [self nvmtlCaptureSnapDynState:&batchState->curDyn];
+        batchState->curDynValid = 1u;
         _snapBatchStateDirty = NO;
+        _snapBatchDirtyMask = 0u;
     }
     nvmtl_snap_batch_entry *entryOut = &batchState->entries[_snapBatchCount++];
     batchState->totalArea += rectArea;
     entryOut->copyRect = copyRect;
+    entryOut->writeRect = writeRect;
     memcpy(entryOut->scissorRect, _sc, sizeof _sc);
+    [self nvmtlCaptureSnapDynState:&entryOut->dyn];
+    if (matchedCount <= 4u) {
+        entryOut->selfSlotCount = matchedCount;
+        memcpy(entryOut->selfSlots, matchedSlots, (size_t)matchedCount * sizeof(matchedSlots[0]));
+    } else {
+        entryOut->selfSlotCount = 0u;
+    }
     entryOut->basePso = _ps;
     entryOut->selectedPso = selectedPso;
     entryOut->vbufBytesMask = _vbufBytesMask;
@@ -7604,9 +8336,17 @@ static BOOL nvmtl_enc_bind_sampler_pipeline(__unsafe_unretained NVMTLRenderComma
     nvmtl_render_enc_tables *tbl = enc->_tbl;
     nvmtl_bind_embedded_render_fast(enc->_cb, enc->_ps, tbl->vbufAt, tbl->vbufOff, tbl->fbufAt, tbl->fbufOff);
     if (__builtin_expect((enc->_ps->_embStageFlags & (NVMTL_EMB_FLAG_VERT_EMBED | NVMTL_EMB_FLAG_FRAG_EMBED)) != 0u, 0)) {
-        enc->_passUsedTexResource = YES;
+        if (!(nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_BAR_AND_COPY) ||
+            nvmtl_embedded_aliases_pass_col(enc->_ps, &tbl->pass, tbl->vbufAt, tbl->vbufOff, tbl->fbufAt, tbl->fbufOff)) {
+            enc->_passUsedTexResource = YES;
+        }
     }
     nvmtl_vk_cmd_bind_set(&enc->_cb->_c, &selected->_p);
+    if (selected == enc->_ps && !(enc->_ps->_embStageFlags & (NVMTL_EMB_FLAG_VERT_EMBED | NVMTL_EMB_FLAG_FRAG_EMBED))) {
+        enc->_cb->_c.bound_emb_pso = (__bridge const void *)enc->_ps;
+    } else {
+        enc->_cb->_c.bound_emb_pso = NULL;
+    }
     return YES;
 }
 static inline BOOL nvmtl_rpd_can_peek(__unsafe_unretained MTLRenderPassColorAttachmentDescriptorArray *attArray) {
@@ -7784,6 +8524,9 @@ static int nvmtl_tex_cached_att_view(nvk_cmdbuf *cmd, __unsafe_unretained NVMTLT
         return [self nvmtlSamplePositionError:@"sample positions: unknown depth/stencil store options"];
 
     if (!cmdBuf->_resources) cmdBuf->_resources = [NVMTLResSet new];
+    tbl->pass.load_dontcare = 0u;
+    tbl->pass.store_dontcare = 0u;
+    tbl->pass.ds_attach_mask = 0u;
     uint32_t loadMask = 0, passW = UINT32_MAX, passH = UINT32_MAX;
     BOOL hasAnyAtt = NO;
     MTLLoadAction colLoadActions[NVMTL_NCOL];
@@ -7835,6 +8578,7 @@ static int nvmtl_tex_cached_att_view(nvk_cmdbuf *cmd, __unsafe_unretained NVMTLT
         tbl->pass.colw[colIdx] = colW;
         tbl->pass.colh[colIdx] = colH;
         if (colTexObj->_clientShaderWrite || surfRoot->_clientShaderWrite) _passRtClientShaderWrite = YES;
+        if (nvmtl_tex_shared_shader_write(colTexObj)) cmdBuf->_wsFinishUnsafe = YES;
         if (nvmtl_hz_untracked_tex(colTexObj)) _hzAttSkip |= 1u << colIdx;
         tbl->pass.col_level[colIdx] = colTexObj->_baseLevel + (uint32_t)colLevel;
         tbl->pass.col_layer[colIdx] = colTexObj->_baseSlice + zslice;
@@ -7855,6 +8599,14 @@ static int nvmtl_tex_cached_att_view(nvk_cmdbuf *cmd, __unsafe_unretained NVMTLT
             }
         } else {
             loadMask |= NVMTL_LOAD_COLOUR(colIdx);
+            if (colLoad == MTLLoadActionDontCare && !nvmtl_dontcare_clears() &&
+                !surfRoot->_surf && !surfRoot->_wsShadow && !surfRoot->_rtShadow) {
+                tbl->pass.load_dontcare |= (uint16_t)NVMTL_LOAD_COLOUR(colIdx);
+            }
+        }
+        if (colStore == MTLStoreActionDontCare && !colAtt.resolveTexture &&
+            !surfRoot->_surf && !surfRoot->_wsShadow && !surfRoot->_rtShadow) {
+            tbl->pass.store_dontcare |= (uint16_t)NVMTL_LOAD_COLOUR(colIdx);
         }
         if (colW < passW) passW = colW;
         if (colH < passH) passH = colH;
@@ -7902,6 +8654,7 @@ static int nvmtl_tex_cached_att_view(nvk_cmdbuf *cmd, __unsafe_unretained NVMTLT
                 tbl->passResDirtyMask |= (uint8_t)(1u << colIdx);
                 __unsafe_unretained NVMTLTexture *resolveRoot = resolveObj->_parent ? resolveObj->_parent : resolveObj;
                 if (resolveObj->_clientShaderWrite || resolveRoot->_clientShaderWrite) _passRtClientShaderWrite = YES;
+                if (nvmtl_tex_shared_shader_write(resolveObj)) cmdBuf->_wsFinishUnsafe = YES;
                 nvmtl_enc_retain_resource(self, resolveObj);
                 if (colIdx == 0u) {
                     _resolve = resolveObj;
@@ -7939,6 +8692,20 @@ static int nvmtl_tex_cached_att_view(nvk_cmdbuf *cmd, __unsafe_unretained NVMTLT
             id<MTLTexture> stencilResRaw = (stencilTex && (stencilStore == MTLStoreActionMultisampleResolve || stencilStore == MTLStoreActionStoreAndMultisampleResolve || stencilStore == MTLStoreActionUnknown)) ? stencilAtt.resolveTexture : nil;
             const BOOL hasDepthRes = depthResRaw != nil;
             const BOOL hasStencilRes = stencilResRaw != nil;
+            __unsafe_unretained NVMTLTexture *dsRoot = dsTexObj->_parent ? dsTexObj->_parent : dsTexObj;
+            tbl->pass.ds_attach_mask = (uint8_t)((depthTex ? 1u : 0u) | (stencilTex ? 2u : 0u));
+            if (depthTex && depthLoadAction == MTLLoadActionDontCare && !nvmtl_dontcare_clears()) {
+                tbl->pass.load_dontcare |= (uint16_t)NVMTL_LOAD_DEPTH;
+            }
+            if (stencilTex && stencilLoadAction == MTLLoadActionDontCare && !nvmtl_dontcare_clears()) {
+                tbl->pass.load_dontcare |= (uint16_t)NVMTL_LOAD_STENCIL;
+            }
+            if (depthTex && depthStore == MTLStoreActionDontCare && !hasDepthRes && !dsRoot->_surf) {
+                tbl->pass.store_dontcare |= (uint16_t)NVMTL_LOAD_DEPTH;
+            }
+            if (stencilTex && stencilStore == MTLStoreActionDontCare && !hasStencilRes && !dsRoot->_surf) {
+                tbl->pass.store_dontcare |= (uint16_t)NVMTL_LOAD_STENCIL;
+            }
             id<MTLTexture> dsResRaw = hasDepthRes ? depthResRaw : stencilResRaw;
             if (dsResRaw && nvmtl_is_texture(dsResRaw)) {
                 __unsafe_unretained NVMTLTexture *dsResObj = (NVMTLTexture *)dsResRaw;
@@ -8029,21 +8796,34 @@ static int nvmtl_tex_cached_att_view(nvk_cmdbuf *cmd, __unsafe_unretained NVMTLT
     if (!_shPend) return;
     _shPend = NO;
     nvmtl_render_enc_tables *tbl = _tbl;
-    if (_cb && tbl && _cb->_c.ndraws != _shFrom) [self nvmtlShadowAdd:0 :0 :tbl->pass.w :tbl->pass.h];
+    if (_cb && tbl && _cb->_c.ndraws != _shFrom && _shPendRect[0] < _shPendRect[2] && _shPendRect[1] < _shPendRect[3]) {
+        [self nvmtlShadowAdd:_shPendRect[0] :_shPendRect[1] :_shPendRect[2] :_shPendRect[3]];
+    }
 }
 - (void)nvmtlShadowRect {
     nvmtl_render_enc_tables *tbl = _tbl;
     if (!_shMask || !_cb || !tbl) return;
     [self nvmtlShadowSettle];
-    if (!_hasSC) { _shPend = YES; _shFrom = _cb->_c.ndraws; return; }
-    int32_t sx, sy; uint32_t sw, sh;
-    nvmtl_clamp_scissor(&tbl->pass, _sc[0], _sc[1], _sc[2], _sc[3], &sx, &sy, &sw, &sh);
-    const uint32_t x0 = sx > 0 ? (uint32_t)sx : 0, y0 = sy > 0 ? (uint32_t)sy : 0;
-    [self nvmtlShadowAdd:x0 :y0 :x0 + sw :y0 + sh];
+    uint32_t rx0 = 0u, ry0 = 0u, rx1 = tbl->pass.w, ry1 = tbl->pass.h;
+    if (_hasSC) {
+        int32_t sx, sy; uint32_t sw, sh;
+        nvmtl_clamp_scissor(&tbl->pass, _sc[0], _sc[1], _sc[2], _sc[3], &sx, &sy, &sw, &sh);
+        rx0 = sx > 0 ? (uint32_t)sx : 0u;
+        ry0 = sy > 0 ? (uint32_t)sy : 0u;
+        rx1 = rx0 + sw;
+        ry1 = ry0 + sh;
+    }
+    _shPend = YES;
+    _shFrom = _cb->_c.ndraws;
+    _shPendRect[0] = rx0;
+    _shPendRect[1] = ry0;
+    _shPendRect[2] = rx1;
+    _shPendRect[3] = ry1;
 }
 - (BOOL)nvmtlBeginPassLoad:(uint32_t)load {
     nvmtl_render_enc_tables *tbl = _tbl;
     if (_refused || !_ps || !tbl) return NO;
+    if (!(load & NVMTL_LOAD_COLOUR(0))) nvmtl_enc_snap_sync_invalidate(self);
     uint32_t keep = tbl->pass.load; tbl->pass.load = load;
     int rc = nvmtl_vk_cmd_begin_pass(&_cb->_c, &tbl->pass, &_ps->_p);
     tbl->pass.load = keep;
@@ -8190,6 +8970,7 @@ static inline uint32_t nvmtl_colour_twin_swap_mask(const nvk_pass *passPtr, __un
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render_ex(&_cb->_c, nvmtl_enc_end_render_flags(self, NO));
         _begun = NO; if (tbl) tbl->pass.load |= keep; _load |= keep; _visPending = visibility;
+        nvmtl_enc_snap_sync_invalidate(self);
         static _Atomic unsigned long long transitions; const unsigned long long k = atomic_fetch_add(&transitions, 1) + 1;
         if (!(k & (k - 1))) nvlog("encoder: pipeline attachment transition #%llu preserves load mask 0x%x (pass %u colour, depth %u, %u samples -> pipeline %s / %s)",
                                  k, keep, _passSig.ncol, _passSig.has_depth, _passSig.samples, pipeObj->_vname.UTF8String ?: "?", pipeObj->_fname.UTF8String ?: "?");
@@ -8198,7 +8979,7 @@ static inline uint32_t nvmtl_colour_twin_swap_mask(const nvk_pass *passPtr, __un
     if (_ps != pipeObj) {
         nvmtl_enc_retain_resource(self, pipeObj);
         _ps = pipeObj;
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_PSO; }
     }
     if (nvmtl_hz_mode()) nvmtl_hz_render_writes(_cb, pipeObj);
     if (_begun) {
@@ -8294,6 +9075,11 @@ static BOOL nvmtl_enc_ensure_pass_begun(__unsafe_unretained NVMTLRenderCommandEn
     if (!bufObj) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)slotIndex); return; }
     nvmtl_render_enc_tables *tbl = _tbl;
     if (slotIndex < NVMTL_NBUFAT) {
+        if (__builtin_expect(nvmtl_vk_p1_hotpath_on() &&
+                             tbl->vbufAt[slotIndex] == bufObj && tbl->vbufOff[slotIndex] == offset &&
+                             !(_vbufBytesMask & (1u << slotIndex)) && !nvmtl_trace_on(), 0)) {
+            return;
+        }
         if (tbl->vbufAt[slotIndex] != bufObj) {
             nvmtl_enc_retain_resource(self, bufObj);
             tbl->vbufAt[slotIndex] = bufObj;
@@ -8302,7 +9088,7 @@ static BOOL nvmtl_enc_ensure_pass_begun(__unsafe_unretained NVMTLRenderCommandEn
         tbl->vbufDirtyMask |= (1u << slotIndex);
         _vbufBoundMask |= (1u << slotIndex);
         _vbufBytesMask &= ~(1u << slotIndex);
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_VBUF; }
     } else {
         if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
         nvmtl_enc_retain_resource(self, bufObj);
@@ -8325,6 +9111,11 @@ static BOOL nvmtl_enc_ensure_pass_begun(__unsafe_unretained NVMTLRenderCommandEn
     if (!bufObj) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)slotIndex); return; }
     nvmtl_render_enc_tables *tbl = _tbl;
     if (slotIndex < NVMTL_NBUFAT) {
+        if (__builtin_expect(nvmtl_vk_p1_hotpath_on() &&
+                             tbl->fbufAt[slotIndex] == bufObj && tbl->fbufOff[slotIndex] == offset &&
+                             !(_fbufBytesMask & (1u << slotIndex)) && !nvmtl_trace_on(), 0)) {
+            return;
+        }
         if (tbl->fbufAt[slotIndex] != bufObj) {
             nvmtl_enc_retain_resource(self, bufObj);
             tbl->fbufAt[slotIndex] = bufObj;
@@ -8333,7 +9124,7 @@ static BOOL nvmtl_enc_ensure_pass_begun(__unsafe_unretained NVMTLRenderCommandEn
         tbl->fbufDirtyMask |= (1u << slotIndex);
         _fbufBoundMask |= (1u << slotIndex);
         _fbufBytesMask &= ~(1u << slotIndex);
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_FBUF; }
     } else {
         if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
         nvmtl_enc_retain_resource(self, bufObj);
@@ -8368,14 +9159,14 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
         tbl->vbufDirtyMask |= (1u << slotIndex);
         _vbufBoundMask |= (1u << slotIndex);
         _vbufBytesMask |= (1u << slotIndex);
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_VBUF; }
     } else if (slotIndex < NVMTL_NBUFAT && stageSet == NVMTL_SET_FRAGMENT) {
         tbl->fbufAt[slotIndex] = bufObj;
         tbl->fbufOff[slotIndex] = ringOff;
         tbl->fbufDirtyMask |= (1u << slotIndex);
         _fbufBoundMask |= (1u << slotIndex);
         _fbufBytesMask |= (1u << slotIndex);
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_FBUF; }
     }
 }
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
@@ -8387,7 +9178,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
         if (slotIndex < NVMTL_NTEX_TRACK) {
             tbl->vtex[slotIndex] = nil;
             _vtexBoundMask[slotIndex >> 6] &= ~(1ull << (slotIndex & 63u));
-            if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+            if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_VTEX; }
         }
         nvlog("setVertexTexture: nil at index %lu", (unsigned long)slotIndex);
         return;
@@ -8403,6 +9194,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
     const int untracked = nvmtl_hz_untracked_tex(texObj);
     int bindFailed = 0;
     if (texObj->_clientShaderWrite || texObj->_tbStorage) _passClientShaderWrite = YES;
+    if (_cb && nvmtl_tex_shared_shader_write(texObj)) _cb->_wsFinishUnsafe = YES;
     if (texObj->_tbView) {
         bindFailed = nvmtl_cb_bind_texel(_cb, img, untracked, NVMTL_SET_VERTEX, (uint32_t)slotIndex, texObj->_tbView, texObj->_tbStorage);
     } else {
@@ -8419,7 +9211,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
         tbl->vtex[slotIndex] = texObj;
         tbl->vtexDirtyMask |= (1u << slotIndex);
         _vtexBoundMask[slotIndex >> 6] |= (1ull << (slotIndex & 63u));
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_VTEX; }
     } else if (!bindFailed) {
         _passHighTexSlotBound = YES;
     }
@@ -8444,7 +9236,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
     if (sampObj) nvmtl_enc_retain_resource(self, sampObj);
     tbl->fsamp[slotIndex] = sampObj;
     tbl->fsampDirtyMask |= (uint16_t)(1u << slotIndex);
-    if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_FSAMP; }
     if (sampObj) _fsampBoundMask |= (uint16_t)(1u << slotIndex);
     else _fsampBoundMask &= (uint16_t)~(1u << slotIndex);
     _fsampClampedMask &= (uint16_t)~(1u << slotIndex);
@@ -8478,7 +9270,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
     if (sampObj) nvmtl_enc_retain_resource(self, sampObj);
     tbl->vsamp[slotIndex] = sampObj;
     tbl->vsampDirtyMask |= (uint16_t)(1u << slotIndex);
-    if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_VSAMP; }
     if (sampObj) _vsampBoundMask |= (uint16_t)(1u << slotIndex);
     else _vsampBoundMask &= (uint16_t)~(1u << slotIndex);
     _vsampClampedMask &= (uint16_t)~(1u << slotIndex);
@@ -8510,13 +9302,29 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
         if (slotIndex < NVMTL_NTEX_TRACK) {
             tbl->ftex[slotIndex] = nil;
             _ftexBoundMask[slotIndex >> 6] &= ~(1ull << (slotIndex & 63u));
-            if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+            if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_FTEX; }
         }
         nvlog("setFragmentTexture: nil at index %lu", (unsigned long)slotIndex);
         return;
     }
     nvmtl_enc_retain_resource(self, texObj);
     __unsafe_unretained NVMTLTexture *rootTex = nvmtl_tex_root(texObj);
+    if (_cb) {
+        if (rootTex->_wsShadow) {
+            _cb->_wsFwdFragWsShadowCount++;
+            void *srcKey = (__bridge void *)rootTex;
+            if (_cb->_wsFwdFragWsShadowSrc == NULL) {
+                _cb->_wsFwdFragWsShadowSrc = srcKey;
+                _cb->_wsFwdFragWsShadowW = rootTex->_i.w;
+                _cb->_wsFwdFragWsShadowH = rootTex->_i.h;
+                _cb->_wsFwdFragWsShadowFmt = rootTex->_fmt;
+            } else if (_cb->_wsFwdFragWsShadowSrc != srcKey) {
+                _cb->_wsFwdFragWsShadowSrc = (void *)1;
+            }
+        } else {
+            _cb->_wsFwdFragOtherTexCount++;
+        }
+    }
     nvmtl_surface_cpu_dump(rootTex);
     nvmtl_surface_in_for_cb(_cb, texObj);
     nvk_image *img = &rootTex->_i;
@@ -8525,6 +9333,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
     const int untracked = nvmtl_hz_untracked_tex(texObj);
     int bindFailed = 0;
     if (texObj->_clientShaderWrite || texObj->_tbStorage) _passClientShaderWrite = YES;
+    if (_cb && nvmtl_tex_shared_shader_write(texObj)) _cb->_wsFinishUnsafe = YES;
     if (texObj->_tbView) {
         bindFailed = nvmtl_cb_bind_texel(_cb, img, untracked, NVMTL_SET_FRAGMENT, (uint32_t)slotIndex, texObj->_tbView, texObj->_tbStorage);
     } else {
@@ -8573,10 +9382,52 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cmd
         tbl->ftex[slotIndex] = texObj;
         tbl->ftexDirtyMask |= (1u << slotIndex);
         _ftexBoundMask[slotIndex >> 6] |= (1ull << (slotIndex & 63u));
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_FTEX; }
     } else if (!bindFailed) {
         _passHighTexSlotBound = YES;
     }
+}
+static BOOL nvmtl_snap_batch_can_bypass_draw(__unsafe_unretained NVMTLRenderCommandEncoder *enc,
+                                             nvk_copy_rect *outDrawRect) {
+    if (!enc || !enc->_begun || !enc->_snapBatchCount || !enc->_snapBatch || !enc->_tbl) return NO;
+    if (enc->_selfSlotN != 0u || !enc->_ps || !enc->_hasSC) return NO;
+    if (!(nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_BYPASS_DRAW)) return NO;
+    if (enc->_visActive || enc->_visPending || enc->_snapBatchBarrierPending) return NO;
+    if (nvmtl_hz_mode() > 0 || enc->_vPixelSampMask || (!nvmtl_hf_passopt_on() && enc->_fPixelSampMask)) return NO;
+    if (enc->_passClientShaderWrite || enc->_passRtClientShaderWrite || enc->_passHighTexSlotBound) return NO;
+    const nvmtl_render_enc_tables *tbl = enc->_tbl;
+    if (tbl->pass.layers > 1u) return NO;
+    __unsafe_unretained NVMTLRenderPipelineState *pso = enc->_ps;
+    if (pso->_p.fetch_copy || pso->_p.fetch_mask || pso->_p.view_mask ||
+        pso->_p.tess || pso->_p.skip_draws || pso->_p.fs_bindless_tex || pso->_p.vs_bindless_tex ||
+        pso->_p.stex_hi[0] != 0u || pso->_p.stex_hi[1] != 0u ||
+        !nvmtl_vk_pipeline_compatible(&enc->_passSig, &pso->_p)) return NO;
+    if (nvmtl_embedded_aliases_pass_col(pso, &tbl->pass, tbl->vbufAt, tbl->vbufOff, tbl->fbufAt, tbl->fbufOff)) return NO;
+    struct nvmtl_snap_batch_state *batchState = enc->_snapBatch;
+    const uint32_t colIdx = batchState->colIndex;
+    if (colIdx >= NVMTL_NCOL || !batchState->srcImg || !batchState->srcImg->img) return NO;
+    if ((enc->_vtexBoundMask[0] >> NVMTL_NTEX_TRACK) != 0ull || enc->_vtexBoundMask[1] != 0ull) return NO;
+    if ((enc->_ftexBoundMask[0] >> NVMTL_NTEX_TRACK) != 0ull || enc->_ftexBoundMask[1] != 0ull) return NO;
+    uint64_t vbits = enc->_vtexBoundMask[0];
+    while (vbits) {
+        const uint32_t s = (uint32_t)__builtin_ctzll(vbits);
+        vbits &= vbits - 1ull;
+        if (tbl->vtex[s] && nvmtl_tex_nvi(tbl->vtex[s])->img == batchState->srcImg->img) return NO;
+    }
+    uint64_t fbits = enc->_ftexBoundMask[0];
+    while (fbits) {
+        const uint32_t s = (uint32_t)__builtin_ctzll(fbits);
+        fbits &= fbits - 1ull;
+        if (tbl->ftex[s] && nvmtl_tex_nvi(tbl->ftex[s])->img == batchState->srcImg->img) return NO;
+    }
+    nvk_copy_rect drawRect = { 0u, 0u, 0u, 0u };
+    if (!nvmtl_p0_compute_exact_write_rect(tbl->pass.colw[colIdx], tbl->pass.colh[colIdx],
+                                           1, enc->_sc, enc->_hasVP ? 1 : 0, enc->_vp, &drawRect)) return NO;
+    for (uint8_t i = 0u; i < enc->_snapBatchCount; i++) {
+        if (!nvmtl_p0_rects_disjoint(batchState->entries[i].writeRect, drawRect)) return NO;
+    }
+    if (outDrawRect) *outDrawRect = drawRect;
+    return YES;
 }
 static void nvmtl_enc_draw_primitives(__unsafe_unretained NVMTLRenderCommandEncoder *enc,
                                       MTLPrimitiveType primType,
@@ -8585,14 +9436,46 @@ static void nvmtl_enc_draw_primitives(__unsafe_unretained NVMTLRenderCommandEnco
                                       NSUInteger instanceCount,
                                       NSUInteger baseInstance) {
     if (!enc->_ps) { nvlog("encoder: draw with no pipeline set"); return; }
+    if (__builtin_expect(nvmtl_vk_p1_hotpath_on() && enc->_begun &&
+                         !enc->_selfSlotN && !enc->_snapBatchCount && !enc->_flushingSnapBatch &&
+                         !enc->_vPixelSampMask && !enc->_fPixelSampMask &&
+                         enc->_cb->_c.bound_emb_pso == (__bridge const void *)enc->_ps &&
+                         !enc->_cb->_c.hz_draw_due && !enc->_cb->_c.hz_wm_dirty &&
+                         !nvmtl_trace_on() && nvmtl_hz_mode() == 0 &&
+                         !enc->_ps->_p.view_mask && !enc->_ps->_p.tess &&
+                         !enc->_ps->_p.fetch_copy && !enc->_ps->_p.fetch_mask &&
+                         !enc->_ps->_p.fetch_zero && !enc->_ps->_p.skip_draws &&
+                         !enc->_ps->_p.gl_uniform_alt, 1)) {
+        nvmtl_render_enc_tables *tbl = enc->_tbl;
+        (void)nvmtl_vk_cmd_prepare_and_draw(&enc->_cb->_c, &enc->_ps->_p, (unsigned)primType,
+                                            tbl ? tbl->vstride : NULL, enc->_vstrideSet,
+                                            (uint32_t)vertexStart, (uint32_t)vertexCount,
+                                            (uint32_t)instanceCount, (uint32_t)baseInstance);
+        nvmtl_enc_snap_sync_mark_draw(enc);
+        return;
+    }
     if (__builtin_expect(!enc->_flushingSnapBatch, 1)) {
-        if (__builtin_expect(enc->_selfSlotN != 0, 0) &&
-            [enc nvmtlTryEnqueueSnapBatchIndexed:NO primType:primType vertexStart:vertexStart drawCount:vertexCount
-                                       indexType:MTLIndexTypeUInt16 indexBuf:nil indexOff:0 baseVertex:0
-                                       instances:instanceCount baseInstance:baseInstance]) {
-            return;
+        if (__builtin_expect(enc->_selfSlotN != 0, 0)) {
+            const BOOL reuseNow = (enc->_snapBatchCount == 0u && !enc->_vPixelSampMask && !enc->_fPixelSampMask &&
+                                   nvmtl_enc_can_reuse_snap_sync_now(enc, enc->_ps, &enc->_ps->_p));
+            if (!reuseNow &&
+                [enc nvmtlTryEnqueueSnapBatchIndexed:NO primType:primType vertexStart:vertexStart drawCount:vertexCount
+                                           indexType:MTLIndexTypeUInt16 indexBuf:nil indexOff:0 baseVertex:0
+                                           instances:instanceCount baseInstance:baseInstance]) {
+                return;
+            }
+            if (__builtin_expect(enc->_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(enc);
+        } else if (__builtin_expect(enc->_snapBatchCount != 0, 0)) {
+            nvk_copy_rect bypassRect = { 0u, 0u, 0u, 0u };
+            if (nvmtl_snap_batch_can_bypass_draw(enc, &bypassRect)) {
+                [enc nvmtlSyncDeferredSnapDyn];
+                enc->_snapBatchStateDirty = YES;
+                enc->_snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_PSO;
+                atomic_fetch_add(&g_p0_snap_bypass_hits, 1);
+            } else {
+                nvmtl_enc_flush_snap_batch(enc);
+            }
         }
-        if (__builtin_expect(enc->_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(enc);
     }
     if (__builtin_expect(enc->_selfSlotN != 0, 0) && primType == MTLPrimitiveTypeTriangle && instanceCount == 1 &&
         vertexCount >= 3 && vertexCount <= 96 && (vertexCount % 3) == 0 && vertexStart <= (NSUInteger)INT32_MAX) {
@@ -8614,6 +9497,7 @@ static void nvmtl_enc_draw_primitives(__unsafe_unretained NVMTLRenderCommandEnco
         nvmtl_vk_cmd_draw(&enc->_cb->_c, (uint32_t)vertexStart, (uint32_t)vertexCount, (uint32_t)instanceCount, (uint32_t)baseInstance);
     }
     if (__builtin_expect(enc->_selfSwappedAny, 0)) nvmtl_enc_self_sample_restore(enc);
+    nvmtl_enc_snap_sync_mark_draw(enc);
 }
 static int nvmtl_enc_vertex_inputs(__unsafe_unretained NVMTLRenderCommandEncoder *enc) {
     if (enc->_ps && enc->_ps->_p.tess) { static int said; if (said++ < 8) nvlog("tess: a primitive draw on a tessellation pipeline (%s) — NOT drawn "
@@ -8747,6 +9631,7 @@ static int nvmtl_enc_vertex_inputs(__unsafe_unretained NVMTLRenderCommandEncoder
     if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
     [self nvmtlCloseVisibility];
     if (mode == MTLVisibilityResultModeDisabled) return;
+    if (_cb) _cb->_wsFinishUnsafe = YES;
     NVMTLRenderEncAux *aux = _aux;
     NVMTLBuffer *visBuf = aux ? aux->_visBuf : nil;
     if (!visBuf || (offset & 7) || offset > visBuf->_b.size ||
@@ -8769,6 +9654,7 @@ static int nvmtl_enc_vertex_inputs(__unsafe_unretained NVMTLRenderCommandEncoder
     [self nvmtlShadowSettle];
     NVMTLRenderEncAux *endAux = _aux;
     if (__builtin_expect(endAux != nil, 0)) {
+        nvmtl_p0_snap_sync_invalidate(&endAux->_snapSync);
         endAux->_snapLease = nil;
         endAux->_svFor = nil;
         endAux->_svKey = nil;
@@ -8862,9 +9748,21 @@ static int nvmtl_enc_vertex_inputs(__unsafe_unretained NVMTLRenderCommandEncoder
         _vp[3] == vpHeight && _vp[4] == vpZNear && _vp[5] == vpZFar) {
         return;
     }
-    if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch) {
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
+    }
     _vp[0] = vpOriginX; _vp[1] = vpOriginY; _vp[2] = vpWidth; _vp[3] = vpHeight; _vp[4] = vpZNear; _vp[5] = vpZFar; _hasVP = YES;
-    if (_begun) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+    if (_begun && !deferDyn) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (v && n) [self setViewport:v[0]]; }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (r && n) [self setScissorRect:r[0]]; }
@@ -8878,9 +9776,18 @@ static int nvmtl_enc_vertex_inputs(__unsafe_unretained NVMTLRenderCommandEncoder
         return;
     }
     _sc[0] = scXVal; _sc[1] = scYVal; _sc[2] = scWVal; _sc[3] = scHVal; _hasSC = YES;
-    if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+    BOOL deferSc = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) {
+        _snapBatchStateDirty = YES;
+        _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_SCISSOR;
+        if (nvmtl_hf_passopt_on() && (nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u && _snapBatch) {
+            _snapBatch->curDynDeferred = 1u;
+            deferSc = YES;
+        }
+    }
     if (!_begun) return;
     [self nvmtlShadowRect];
+    if (deferSc) return;
     int32_t scX, scY; uint32_t scW, scH;
     nvmtl_clamp_scissor(&_tbl->pass, _sc[0], _sc[1], _sc[2], _sc[3], &scX, &scY, &scW, &scH);
     nvmtl_vk_cmd_set_scissor(&_cb->_c, scX, scY, scW, scH);
@@ -8888,16 +9795,40 @@ static int nvmtl_enc_vertex_inputs(__unsafe_unretained NVMTLRenderCommandEncoder
 - (void)setCullMode:(MTLCullMode)mode {
     const int nextCull = (_cull & 4) | (mode == MTLCullModeFront ? 1 : mode == MTLCullModeBack ? 2 : 0);
     if (nextCull == _cull) return;
-    if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch) {
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
+    }
     _cull = nextCull;
-    if (_begun) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    if (_begun && !deferDyn) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
 }
 - (void)setFrontFacingWinding:(MTLWinding)w {
     const int nextCull = (_cull & 3) | (w == MTLWindingCounterClockwise ? 4 : 0);
     if (nextCull == _cull) return;
-    if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch) {
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
+    }
     _cull = nextCull;
-    if (_begun) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    if (_begun && !deferDyn) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
 }
 // GPU-encoded commands (NVMTL_GPU_ICB=1): the records a kernel wrote are gathered, per candidate pipeline (one that was made with
 // supportIndirectCommandBuffers, or the pipeline the encoder already holds) and per primitive type, into indirect arguments whose
@@ -9069,16 +10000,50 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
     const uint8_t wantClip = mode == MTLDepthClipModeClip ? 1u : 0u;
-    if (__builtin_expect(_snapBatchCount != 0, 0) && _cb->_c.dyn_clip != wantClip) nvmtl_enc_flush_snap_batch(self);
+    const uint8_t curClip = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid)
+        ? _snapBatch->curDyn.depthClip
+        : ((_cb->_c.dyn_valid & NVMTL_DYN_CLIP) ? _cb->_c.dyn_clip : 1u);
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0) && curClip != wantClip) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch && _snapBatch->curDynValid) {
+                _snapBatch->curDyn.depthClip = wantClip;
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
+    }
     if (wantClip != 1u) _cb->_encDynDirty |= (1u << 3);
+    if (deferDyn) return;
     if (nvmtl_vk_cmd_set_depth_clip(&_cb->_c, mode == MTLDepthClipModeClip))
         nvlog("setDepthClipMode:%lu REFUSED — VK_EXT_depth_clip_enable is not enabled on this device",
               (unsigned long)mode);
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
     const uint8_t wantLines = mode == MTLTriangleFillModeLines ? 1u : 0u;
-    if (__builtin_expect(_snapBatchCount != 0, 0) && _cb->_c.dyn_poly != wantLines) nvmtl_enc_flush_snap_batch(self);
+    const uint8_t curPoly = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid)
+        ? _snapBatch->curDyn.polyLines
+        : ((_cb->_c.dyn_valid & NVMTL_DYN_POLY) ? _cb->_c.dyn_poly : 0u);
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0) && curPoly != wantLines) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch && _snapBatch->curDynValid) {
+                _snapBatch->curDyn.polyLines = wantLines;
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
+    }
     if (wantLines != 0u) _cb->_encDynDirty |= (1u << 2);
+    if (deferDyn) return;
     if (nvmtl_vk_cmd_set_polygon_mode(&_cb->_c, mode == MTLTriangleFillModeLines))
         nvlog("setTriangleFillMode:%lu REFUSED — VK_EXT_extended_dynamic_state3 is not enabled on this device",
               (unsigned long)mode);
@@ -9086,18 +10051,42 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)setDepthStencilState:(__unsafe_unretained id<MTLDepthStencilState>)depthState {
     __unsafe_unretained NVMTLDepthStencilState *dsObj = (NVMTLDepthStencilState *)depthState;
     if (dsObj == _ds) return;
-    if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch) {
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
+    }
     if (dsObj) nvmtl_enc_retain_resource(self, dsObj);
     _ds = dsObj;
-    [self nvmtlApplyDepthStencil];
+    if (!deferDyn) [self nvmtlApplyDepthStencil];
 }
 // macOS 26: the depth bounds test. Setting a range turns the test on for the rest of the encoder; fragments whose STORED
 // attachment depth is outside [min, max] are discarded. Apple applies no test until this is called.
 - (void)setDepthTestMinBound:(float)lo maxBound:(float)hi {
     if (_dbOn && _dbLo == lo && _dbHi == hi) return;
-    if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch) {
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
+    }
     _dbOn = YES; _dbLo = lo; _dbHi = hi;
-    [self nvmtlApplyDepthStencil];
+    if (!deferDyn) [self nvmtlApplyDepthStencil];
 }
 // macOS 26: a logical-to-physical colour attachment map. Measured on Apple GPUs, a Metal 3 encoder accepts it and nothing
 // changes, because a Metal 3 render pipeline always uses the identity mapping (only Metal 4 pipelines inherit the map).
@@ -9122,14 +10111,47 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
         nvmtl_enc_retain_resource(enc, idxBuf);
         enc->_lastIdxBuf = idxBuf;
     }
+    if (__builtin_expect(nvmtl_vk_p1_hotpath_on() && enc->_begun &&
+                         !enc->_selfSlotN && !enc->_snapBatchCount && !enc->_flushingSnapBatch &&
+                         !enc->_vPixelSampMask && !enc->_fPixelSampMask &&
+                         enc->_cb->_c.bound_emb_pso == (__bridge const void *)enc->_ps &&
+                         !enc->_cb->_c.hz_draw_due && !enc->_cb->_c.hz_wm_dirty &&
+                         !nvmtl_trace_on() && nvmtl_hz_mode() == 0 &&
+                         !enc->_ps->_p.view_mask && !enc->_ps->_p.tess &&
+                         !enc->_ps->_p.fetch_copy && !enc->_ps->_p.fetch_mask &&
+                         !enc->_ps->_p.fetch_zero && !enc->_ps->_p.skip_draws &&
+                         !enc->_ps->_p.gl_uniform_alt, 1)) {
+        nvmtl_render_enc_tables *tbl = enc->_tbl;
+        (void)nvmtl_vk_cmd_prepare_and_draw_indexed(&enc->_cb->_c, &enc->_ps->_p, (unsigned)primType,
+                                                    tbl ? tbl->vstride : NULL, enc->_vstrideSet,
+                                                    &idxBuf->_b, indexBufferOffset, (uint32_t)indexCount,
+                                                    indexType == MTLIndexTypeUInt32,
+                                                    (uint32_t)instanceCount, (int32_t)baseVertex, (uint32_t)baseInstance);
+        nvmtl_enc_snap_sync_mark_draw(enc);
+        return;
+    }
     if (__builtin_expect(!enc->_flushingSnapBatch, 1)) {
-        if (__builtin_expect(enc->_selfSlotN != 0, 0) &&
-            [enc nvmtlTryEnqueueSnapBatchIndexed:YES primType:primType vertexStart:0 drawCount:indexCount
-                                       indexType:indexType indexBuf:idxBuf indexOff:indexBufferOffset baseVertex:baseVertex
-                                       instances:instanceCount baseInstance:baseInstance]) {
-            return;
+        if (__builtin_expect(enc->_selfSlotN != 0, 0)) {
+            const BOOL reuseNow = (enc->_snapBatchCount == 0u && !enc->_vPixelSampMask && !enc->_fPixelSampMask &&
+                                   nvmtl_enc_can_reuse_snap_sync_now(enc, enc->_ps, &enc->_ps->_p));
+            if (!reuseNow &&
+                [enc nvmtlTryEnqueueSnapBatchIndexed:YES primType:primType vertexStart:0 drawCount:indexCount
+                                           indexType:indexType indexBuf:idxBuf indexOff:indexBufferOffset baseVertex:baseVertex
+                                           instances:instanceCount baseInstance:baseInstance]) {
+                return;
+            }
+            if (__builtin_expect(enc->_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(enc);
+        } else if (__builtin_expect(enc->_snapBatchCount != 0, 0)) {
+            nvk_copy_rect bypassRect = { 0u, 0u, 0u, 0u };
+            if (nvmtl_snap_batch_can_bypass_draw(enc, &bypassRect)) {
+                [enc nvmtlSyncDeferredSnapDyn];
+                enc->_snapBatchStateDirty = YES;
+                enc->_snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_PSO;
+                atomic_fetch_add(&g_p0_snap_bypass_hits, 1);
+            } else {
+                nvmtl_enc_flush_snap_batch(enc);
+            }
         }
-        if (__builtin_expect(enc->_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(enc);
     }
     if (nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(idxBuf)) nvmtl_hz_declare_buffer(&enc->_cb->_c, &idxBuf->_b, 0, 1);
     if (__builtin_expect(enc->_selfSlotN != 0, 0) && primType == MTLPrimitiveTypeTriangle && instanceCount == 1 &&
@@ -9156,6 +10178,7 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
                                   (uint32_t)instanceCount, (int32_t)baseVertex, (uint32_t)baseInstance);
     }
     if (__builtin_expect(enc->_selfSwappedAny, 0)) nvmtl_enc_self_sample_restore(enc);
+    nvmtl_enc_snap_sync_mark_draw(enc);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType
                   indexBuffer:(__unsafe_unretained id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)offset
@@ -9172,32 +10195,100 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
 }
 
 - (void)setStencilReferenceValue:(uint32_t)ref {
-    if (__builtin_expect(_snapBatchCount != 0, 0) && (!_hasRef || _cb->_c.st_ref[0] != ref || _cb->_c.st_ref[1] != ref)) {
-        nvmtl_enc_flush_snap_batch(self);
+    const uint32_t curRef0 = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid) ? _snapBatch->curDyn.stencilRef[0] : _cb->_c.st_ref[0];
+    const uint32_t curRef1 = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid) ? _snapBatch->curDyn.stencilRef[1] : _cb->_c.st_ref[1];
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0) && (!_hasRef || curRef0 != ref || curRef1 != ref)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch && _snapBatch->curDynValid) {
+                _snapBatch->curDyn.hasStencilRef = YES;
+                _snapBatch->curDyn.stencilRef[0] = ref;
+                _snapBatch->curDyn.stencilRef[1] = ref;
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
     }
-    nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, ref, ref); _hasRef = YES;
+    _hasRef = YES;
+    if (!deferDyn) nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, ref, ref);
 }
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
-    if (__builtin_expect(_snapBatchCount != 0, 0) && (!_hasRef || _cb->_c.st_ref[0] != f || _cb->_c.st_ref[1] != b)) {
-        nvmtl_enc_flush_snap_batch(self);
+    const uint32_t curRef0 = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid) ? _snapBatch->curDyn.stencilRef[0] : _cb->_c.st_ref[0];
+    const uint32_t curRef1 = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid) ? _snapBatch->curDyn.stencilRef[1] : _cb->_c.st_ref[1];
+    BOOL deferDyn = NO;
+    if (__builtin_expect(_snapBatchCount != 0, 0) && (!_hasRef || curRef0 != f || curRef1 != b)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && _snapBatch && _snapBatch->curDynValid) {
+                _snapBatch->curDyn.hasStencilRef = YES;
+                _snapBatch->curDyn.stencilRef[0] = f;
+                _snapBatch->curDyn.stencilRef[1] = b;
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
     }
-    nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, f, b); _hasRef = YES;
+    _hasRef = YES;
+    if (!deferDyn) nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, f, b);
 }
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+    const int useMir = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid);
+    const float curBias0 = useMir ? _snapBatch->curDyn.depthBias[0] : ((_cb->_c.dyn_valid & NVMTL_DYN_DBIAS) ? _cb->_c.dyn_dbias[0] : 0.0f);
+    const float curSlope = useMir ? _snapBatch->curDyn.depthBias[1] : ((_cb->_c.dyn_valid & NVMTL_DYN_DBIAS) ? _cb->_c.dyn_dbias[2] : 0.0f);
+    const float curClamp = useMir ? _snapBatch->curDyn.depthBias[2] : ((_cb->_c.dyn_valid & NVMTL_DYN_DBIAS) ? _cb->_c.dyn_dbias[1] : 0.0f);
+    BOOL deferDyn = NO;
     if (__builtin_expect(_snapBatchCount != 0, 0) &&
-        (_cb->_c.dyn_dbias[0] != bias || _cb->_c.dyn_dbias[1] != slope || _cb->_c.dyn_dbias[2] != clamp)) {
-        nvmtl_enc_flush_snap_batch(self);
+        (curBias0 != bias || curSlope != slope || curClamp != clamp)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && useMir) {
+                _snapBatch->curDyn.depthBias[0] = bias;
+                _snapBatch->curDyn.depthBias[1] = slope;
+                _snapBatch->curDyn.depthBias[2] = clamp;
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
     }
     if (bias != 0.0f || slope != 0.0f || clamp != 0.0f) _cb->_encDynDirty |= (1u << 1);
-    nvmtl_vk_cmd_set_depth_bias(&_cb->_c, bias, slope, clamp);
+    if (!deferDyn) nvmtl_vk_cmd_set_depth_bias(&_cb->_c, bias, slope, clamp);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    const int useMir = (_snapBatchCount != 0 && _snapBatch && _snapBatch->curDynValid);
+    const float curR = useMir ? _snapBatch->curDyn.blendColor[0] : ((_cb->_c.dyn_valid & NVMTL_DYN_BLEND) ? _cb->_c.dyn_blend[0] : 0.0f);
+    const float curG = useMir ? _snapBatch->curDyn.blendColor[1] : ((_cb->_c.dyn_valid & NVMTL_DYN_BLEND) ? _cb->_c.dyn_blend[1] : 0.0f);
+    const float curB = useMir ? _snapBatch->curDyn.blendColor[2] : ((_cb->_c.dyn_valid & NVMTL_DYN_BLEND) ? _cb->_c.dyn_blend[2] : 0.0f);
+    const float curA = useMir ? _snapBatch->curDyn.blendColor[3] : ((_cb->_c.dyn_valid & NVMTL_DYN_BLEND) ? _cb->_c.dyn_blend[3] : 0.0f);
+    BOOL deferDyn = NO;
     if (__builtin_expect(_snapBatchCount != 0, 0) &&
-        (_cb->_c.dyn_blend[0] != r || _cb->_c.dyn_blend[1] != g || _cb->_c.dyn_blend[2] != b || _cb->_c.dyn_blend[3] != a)) {
-        nvmtl_enc_flush_snap_batch(self);
+        (curR != r || curG != g || curB != b || curA != a)) {
+        if ((nvmtl_vk_p0_snap_mask() & NVMTL_P0_SNAP_DYN_STATE) != 0u) {
+            _snapBatchStateDirty = YES;
+            _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_DYN;
+            if (nvmtl_hf_passopt_on() && useMir) {
+                _snapBatch->curDyn.blendColor[0] = r;
+                _snapBatch->curDyn.blendColor[1] = g;
+                _snapBatch->curDyn.blendColor[2] = b;
+                _snapBatch->curDyn.blendColor[3] = a;
+                _snapBatch->curDynDeferred = 1u;
+                deferDyn = YES;
+            }
+        } else {
+            nvmtl_enc_flush_snap_batch(self);
+        }
     }
     if (r != 0.0f || g != 0.0f || b != 0.0f || a != 0.0f) _cb->_encDynDirty |= (1u << 0);
-    float rgba[4] = { r, g, b, a }; nvmtl_vk_cmd_set_blend_color(&_cb->_c, rgba);
+    if (!deferDyn) { float rgba[4] = { r, g, b, a }; nvmtl_vk_cmd_set_blend_color(&_cb->_c, rgba); }
 }
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     if (i >= NVMTL_NBUFAT && __builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
@@ -9205,7 +10296,7 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
     nvmtl_render_enc_tables *tbl = _tbl;
     if (i < NVMTL_NBUFAT && tbl->vbufAt[i]) {
         tbl->vbufOff[i] = off;
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_VBUF; }
     }
     if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off))
         nvlog("setVertexBufferOffset: nothing bound at vertex index %lu", (unsigned long)i);
@@ -9215,12 +10306,14 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
     if (st == MTLAttributeStrideStatic) {
         if (__builtin_expect(_snapBatchCount != 0, 0) && (_vstrideSet & (1u << i))) nvmtl_enc_flush_snap_batch(self);
         _vstrideSet &= ~(1u << i);
+        _cb->_c.vb_dirty_mask |= (1u << i);
         return;
     }
     if (st > UINT32_MAX) {
         if (__builtin_expect(_snapBatchCount != 0, 0) && (_vstrideSet & (1u << i))) nvmtl_enc_flush_snap_batch(self);
         nvlog("apps-dyn: attributeStride %lu at vertex buffer index %lu does not fit — the index keeps NO stride", (unsigned long)st, (unsigned long)i);
         _vstrideSet &= ~(1u << i);
+        _cb->_c.vb_dirty_mask |= (1u << i);
         return;
     }
     nvmtl_render_enc_tables *tbl = _tbl;
@@ -9228,6 +10321,7 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
         nvmtl_enc_flush_snap_batch(self);
     }
     tbl->vstride[i] = (uint32_t)st; _vstrideSet |= 1u << i;
+    _cb->_c.vb_dirty_mask |= (1u << i);
     nvtrace("VBSTRIDE[%lu] -> %lu", (unsigned long)i, (unsigned long)st);
 }
 - (void)setVertexBuffer:(__unsafe_unretained id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)slotIndex {
@@ -9246,7 +10340,7 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
     nvmtl_render_enc_tables *tbl = _tbl;
     if (i < NVMTL_NBUFAT && tbl->fbufAt[i]) {
         tbl->fbufOff[i] = off;
-        if (__builtin_expect(_snapBatchCount != 0, 0)) _snapBatchStateDirty = YES;
+        if (__builtin_expect(_snapBatchCount != 0, 0)) { _snapBatchStateDirty = YES; _snapBatchDirtyMask |= NVMTL_SNAP_DIRTY_FBUF; }
     }
     if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, off))
         nvlog("setFragmentBufferOffset: nothing bound at fragment index %lu", (unsigned long)i);
@@ -9351,20 +10445,23 @@ static void nvmtl_enc_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder
 static inline void nvmtl_render_use_res_zclear(__unsafe_unretained NVMTLRenderCommandEncoder *enc,
                                                __unsafe_unretained id<MTLResource> resObj,
                                                MTLResourceUsage usage) {
-    if ((usage & MTLResourceUsageWrite) != 0) enc->_passClientShaderWrite = YES;
+    if ((usage & MTLResourceUsageWrite) != 0) {
+        enc->_passClientShaderWrite = YES;
+        nvmtl_enc_snap_sync_invalidate(enc);
+    }
     if (nvmtl_is_texture(resObj)) {
         enc->_passUsedTexResource = YES;
         nvmtl_tex_flush_zero_fill_cb(&enc->_cb->_c, (NVMTLTexture *)resObj);
     }
 }
 - (void)useResource:(id<MTLResource>)resObj usage:(MTLResourceUsage)usage { if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self); nvmtl_enc_retain_resource(self, resObj); nvmtl_hz_use(_cb, resObj, usage); nvmtl_render_use_res_zclear(self, resObj, usage); }
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heapList count:(NSUInteger)heapCount { if (heapCount > 0) _passClientShaderWrite = YES; for (NSUInteger heapIdx = 0; heapIdx < heapCount; heapIdx++) nvmtl_use_heap(_cb, heapList[heapIdx]); }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heapList count:(NSUInteger)heapCount { if (heapCount > 0) { _passClientShaderWrite = YES; nvmtl_enc_snap_sync_invalidate(self); } for (NSUInteger heapIdx = 0; heapIdx < heapCount; heapIdx++) nvmtl_use_heap(_cb, heapList[heapIdx]); }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)st { nvtrace("USEHEAPS %lu stages %lu", (unsigned long)n, (unsigned long)st); for (NSUInteger i = 0; i < n; i++) [self useHeap:h[i] stages:st]; }
 - (void)useResource:(id<MTLResource>)resObj usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self); nvmtl_enc_retain_resource(self, resObj); nvmtl_hz_use(_cb, resObj, usage); nvmtl_render_use_res_zclear(self, resObj, usage); nvtrace("USERES %s %p usage %lu stages %lu", object_getClassName(resObj), (__bridge void *)resObj, (unsigned long)usage, (unsigned long)stages); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])resList count:(NSUInteger)resCount usage:(MTLResourceUsage)usage { if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self); for (NSUInteger idx = 0; idx < resCount; idx++) { nvmtl_enc_retain_resource(self, resList[idx]); nvmtl_hz_use(_cb, resList[idx], usage); nvmtl_render_use_res_zclear(self, resList[idx], usage); } }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])resList count:(NSUInteger)resCount usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self); for (NSUInteger idx = 0; idx < resCount; idx++) { nvmtl_enc_retain_resource(self, resList[idx]); nvmtl_hz_use(_cb, resList[idx], usage); nvmtl_render_use_res_zclear(self, resList[idx], usage); } nvtrace("USERES x%lu usage %lu stages %lu", (unsigned long)resCount, (unsigned long)usage, (unsigned long)stages); }
-- (void)useHeap:(id<MTLHeap>)heapObj { if (heapObj) _passClientShaderWrite = YES; nvmtl_use_heap(_cb, heapObj); }
-- (void)useHeap:(id<MTLHeap>)heapObj stages:(MTLRenderStages)stages { (void)stages; if (heapObj) _passClientShaderWrite = YES; nvmtl_use_heap(_cb, heapObj); }
+- (void)useHeap:(id<MTLHeap>)heapObj { if (heapObj) { _passClientShaderWrite = YES; nvmtl_enc_snap_sync_invalidate(self); } nvmtl_use_heap(_cb, heapObj); }
+- (void)useHeap:(id<MTLHeap>)heapObj stages:(MTLRenderStages)stages { (void)stages; if (heapObj) { _passClientShaderWrite = YES; nvmtl_enc_snap_sync_invalidate(self); } nvmtl_use_heap(_cb, heapObj); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self); nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)textureBarrier {
     if (__builtin_expect(_snapBatchCount != 0, 0)) {
@@ -9372,12 +10469,14 @@ static inline void nvmtl_render_use_res_zclear(__unsafe_unretained NVMTLRenderCo
         _snapBatchBarrierScope = 0;
         nvmtl_enc_flush_snap_batch_barrier(self, NO);
     }
+    nvmtl_enc_snap_sync_invalidate(self);
     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API);
     nvmtl_vk_cmd_barrier(&_cb->_c);
 }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st { if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self); }
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
     if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    nvmtl_enc_snap_sync_invalidate(self);
     // in a pass begun without a barrier the wait must order what came before the pass: restart it behind one
     if (nvmtl_hz_mode() == 1 && _cb->_c.hz_dyn) { [self nvmtlHzRestart:NO]; return; }
     if (nvmtl_hz_mode() == 2) nvmtl_hz_force_full(&_cb->_c, 1);
@@ -9386,6 +10485,9 @@ static inline void nvmtl_render_use_res_zclear(__unsafe_unretained NVMTLRenderCo
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)afterStages beforeStages:(MTLRenderStages)beforeStages {
     (void)afterStages;
     (void)beforeStages;
+    if (!nvmtl_hf_passopt_on() || (scope & ~(MTLBarrierScopeRenderTargets | MTLBarrierScopeTextures)) != 0) {
+        nvmtl_enc_snap_sync_invalidate(self);
+    }
     if (__builtin_expect(_snapBatchCount != 0, 0)) {
         if ((scope & ~(MTLBarrierScopeRenderTargets | MTLBarrierScopeTextures)) == 0) {
             _snapBatchBarrierPending = YES;
@@ -9404,6 +10506,7 @@ static inline void nvmtl_render_use_res_zclear(__unsafe_unretained NVMTLRenderCo
     (void)resCount;
     (void)afterStages;
     (void)beforeStages;
+    nvmtl_enc_snap_sync_invalidate(self);
     if (__builtin_expect(_snapBatchCount != 0, 0)) {
         _snapBatchBarrierPending = NO;
         _snapBatchBarrierScope = 0;
@@ -9414,6 +10517,7 @@ static inline void nvmtl_render_use_res_zclear(__unsafe_unretained NVMTLRenderCo
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    nvmtl_enc_snap_sync_invalidate(self);
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
     [self nvmtlHzForceFull];
@@ -9431,6 +10535,7 @@ static inline void nvmtl_render_use_res_zclear(__unsafe_unretained NVMTLRenderCo
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)idx
           indexBufferOffset:(NSUInteger)ioff indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     if (__builtin_expect(_snapBatchCount != 0, 0)) nvmtl_enc_flush_snap_batch(self);
+    nvmtl_enc_snap_sync_invalidate(self);
     NVMTLBuffer *ni = (NVMTLBuffer *)idx, *nb = (NVMTLBuffer *)buf;
     if (!ni || !nb) { nvlog("drawIndexedPrimitives:indirectBuffer: nil"); return; }
     [self nvmtlHzForceFull];
@@ -9498,13 +10603,9 @@ static inline void nvmtl_render_use_res_zclear(__unsafe_unretained NVMTLRenderCo
     if (_cb->_c.skip_group == _groupDepth) _cb->_c.skip_group = 0; if (_groupDepth) _groupDepth--; }
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)setLabel:(NSString *)labelStr {
-    if (labelStr) {
-        nvmtl_enc_aux(self)->_label = [labelStr copy];
-    } else if (_aux) {
-        _aux->_label = nil;
-    }
+    _label = labelStr ? [labelStr copy] : nil;
 }
-- (NSString *)label { return _aux ? _aux->_label : nil; }
+- (NSString *)label { return _label; }
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
 // -commandBuffer is SPI on Apple's encoders (_MTLCommandEncoder), not in the MTLCommandEncoder protocol, but apps call it:
 // Hades asks every render encoder for its command buffer each frame; the forwarding stub answered nil and messages to the
@@ -11206,6 +12307,7 @@ static void nvmtl_zprobe_drain(void) {
     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
+    if (_cb && nvmtl_tex_shared_shader_write(nt)) _cb->_wsFinishUnsafe = YES;
     nvk_image *compImg = nvmtl_tex_nvi(nt);
     if (nt->_tbView) nvmtl_cb_bind_texel(_cb, compImg, nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
@@ -11283,7 +12385,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     while (writeMask) {
         const unsigned slotIdx = (unsigned)__builtin_ctz(writeMask);
         writeMask &= writeMask - 1u;
-        if (_baN[slotIdx] == 2 && _baObj[slotIdx]) [_cb->_resources addObject:_baObj[slotIdx]];
+        if (_baN[slotIdx] == 2 && _baObj[slotIdx]) {
+            [_cb->_resources addObject:_baObj[slotIdx]];
+            if ([_baObj[slotIdx] isKindOfClass:[NVMTLBuffer class]] && nvmtl_buf_host_visible((NVMTLBuffer *)_baObj[slotIdx])) {
+                _cb->_wsFinishUnsafe = YES;
+            }
+        }
     }
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
@@ -11645,6 +12752,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     NVMTL_HZ_BLIT(src, dst);   // hazard model: a tracked blit
     NVMTLBuffer *s = (NVMTLBuffer *)src, *d = (NVMTLBuffer *)dst;
     if (!s || !d) { nvlog("blit copyFromBuffer: nil"); return; }
+    if (nvmtl_buf_host_visible(d)) _cb->_wsFinishUnsafe = YES;
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
@@ -11654,6 +12762,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     NVMTL_HZ_BLIT(nil, buf);   // hazard model: a tracked blit
     NVMTLBuffer *b = (NVMTLBuffer *)buf;
     if (!b) { nvlog("blit fillBuffer: nil buffer"); return; }
+    if (nvmtl_buf_host_visible(b)) _cb->_wsFinishUnsafe = YES;
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
     if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &b->_b, range.location, range.length, value))
@@ -11704,7 +12813,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
         && (!s->_surf || !d->_surf || IOSurfaceGetID(s->_surf) != IOSurfaceGetID(d->_surf))
         && (dl + d->_baseLevel == 0) && (ds + d->_baseSlice == 0) && (dof.z == 0) && ((size.depth ? size.depth : 1) == 1)
         && (!_cb->_surfDirty || ![_cb->_surfDirty containsObject:dstRoot])
-        && (!_cb->_surfOverwrites || ![_cb->_surfOverwrites containsObject:dstRoot]);
+        && !nvmtl_cb_surf_overwrites_has(_cb, dstRoot);
     if (directRtHost) {
         if (nvmtl_vk_cmd_copy_image_sub3(&_cb->_c, [s nvi], (uint32_t)sl + s->_baseLevel, (uint32_t)ss + s->_baseSlice, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
                                          &dstRoot->_rtShadowHost, 0u, 0u, (uint32_t)dof.x, (uint32_t)dof.y, 0u,
@@ -11732,6 +12841,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
 - (void)resolveCounters:(id)sb inRange:(NSRange)r destinationBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)off {
     NVMTLBuffer *b = (NVMTLBuffer *)dst;
     if (!b || !r.length) { nvlog("resolveCounters: no destination buffer or empty range"); nvmtl_counter_recording_failed(_cb); return; }
+    _cb->_wsFinishUnsafe = YES;
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
     NVMTLCounterSampleBuffer *s = [sb isKindOfClass:[NVMTLCounterSampleBuffer class]] ? sb : nil;
@@ -11888,6 +12998,7 @@ destinationBytesPerImage:(NSUInteger)img {
     NVMTL_HZ_BLIT(src, dst);   // hazard model: a tracked blit
     NVMTLTexture *t = (NVMTLTexture *)src; NVMTLBuffer *b = (NVMTLBuffer *)dst;
     if (!t || !b) { nvlog("blit copyFromTexture:toBuffer: nil"); return; }
+    _cb->_wsFinishUnsafe = YES;
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
     [_cb->_resources addObject:b];
@@ -11937,6 +13048,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)synchronizeResource:(id<MTLResource>)r {
     if (!r) return;
+    if (_cb) _cb->_wsFinishUnsafe = YES;
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:r];
     if ([(id)r isKindOfClass:[NVMTLBuffer class]] && ((NVMTLBuffer *)r)->_shadow.map) {
@@ -12028,7 +13140,15 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     NVMTLRenderCommandEncoder *enc = [NVMTLRenderCommandEncoder new];
     enc->_tbl = nvmtl_enc_tables_acquire();
     _nEnc++;
+    _wsFwdRenderPasses++;
     enc->_cb = self;
+    _c.bound_emb_pso = NULL;
+    if (!nvmtl_hf_passopt_on()) {
+        _c.stage_bind_dirty = NVMTL_STAGE_DIRTY_ALL;
+        _c.vb_dirty_mask = ~0u;
+    } else if (_c.bound_vin_dyn != 0u) {
+        _c.vb_dirty_mask = ~0u;
+    }
     if (!_resources) _resources = [NVMTLResSet new];
     _c.restart_off = 0;
     if (__builtin_expect(!_encDynInited, 0)) {
@@ -12216,6 +13336,122 @@ static void nvmtl_late_present(void) {
 // cannot order that swap after an NVK fence, so wait for the pixels to finish
 // before allowing the surface to become scanout. Other applications keep the
 // normal submission-only contract.
+enum { NVMTL_WS_FINISH_PIPE_MAX_DEPTH = 8 };
+typedef struct {
+    const void *retAddr;
+    uint8_t verdict;
+} nvmtl_ws_finish_caller_slot;
+static os_unfair_lock gWsFinishCallerLock = OS_UNFAIR_LOCK_INIT;
+static nvmtl_ws_finish_caller_slot gWsFinishCallerCache[16];
+static uint32_t gWsFinishCallerNext = 0;
+static os_unfair_lock gWsFinishPipeLock = OS_UNFAIR_LOCK_INIT;
+static NVMTLCommandBuffer *gWsFinishPipeSlots[NVMTL_WS_FINISH_PIPE_MAX_DEPTH];
+static uint32_t gWsFinishPipeCursor = 0;
+static uint32_t gWsFinishPipeOccupied = 0;
+static _Atomic uint64_t gWsFinishPipeDeferred = 0;
+static _Atomic uint64_t gWsFinishPipeWaitedOld = 0;
+static void nvmtl_cb_wait_completed_direct(NVMTLCommandBuffer *cb);
+static uint32_t nvmtl_ws_finish_pipe_config(BOOL *outForce) {
+    static int cachedForce = -1;
+    static int cachedDepth = -1;
+    static dispatch_once_t cfgOnce;
+    dispatch_once(&cfgOnce, ^{
+        const char *forceEnv = getenv("NVMTL_WS_FINISH_PIPELINE_FORCE");
+        cachedForce = (forceEnv && forceEnv[0] == '1') ? 1 : 0;
+        const char *enEnv = getenv("NVMTL_WS_FINISH_PIPELINE");
+        if (enEnv && enEnv[0] == '0') {
+            cachedDepth = 0;
+        } else {
+            uint32_t depthVal = 2u;
+            const char *depthEnv = getenv("NVMTL_WS_FINISH_PIPELINE_DEPTH");
+            if (depthEnv && depthEnv[0] != '\0') {
+                long parsed = strtol(depthEnv, NULL, 10);
+                if (parsed <= 0) depthVal = 0u;
+                else if (parsed > NVMTL_WS_FINISH_PIPE_MAX_DEPTH) depthVal = NVMTL_WS_FINISH_PIPE_MAX_DEPTH;
+                else depthVal = (uint32_t)parsed;
+            }
+            cachedDepth = (int)depthVal;
+        }
+    });
+    if (outForce) *outForce = (cachedForce == 1);
+    if (cachedDepth <= 0) return 0u;
+    if (!cachedForce && !nvmtl_is_windowserver()) return 0u;
+    return (uint32_t)cachedDepth;
+}
+static BOOL nvmtl_ws_finish_caller_is_quartzcore_finish(const void *retAddr) {
+    if (!retAddr) return NO;
+    os_unfair_lock_lock(&gWsFinishCallerLock);
+    for (uint32_t idx = 0; idx < 16u; idx++) {
+        if (gWsFinishCallerCache[idx].retAddr == retAddr && gWsFinishCallerCache[idx].verdict != 0u) {
+            const BOOL match = (gWsFinishCallerCache[idx].verdict == 2u);
+            os_unfair_lock_unlock(&gWsFinishCallerLock);
+            return match;
+        }
+    }
+    os_unfair_lock_unlock(&gWsFinishCallerLock);
+    BOOL matched = NO;
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr(retAddr, &info) && info.dli_fname && info.dli_sname) {
+        const BOOL inQuartzCore = (strstr(info.dli_fname, "QuartzCore") != NULL);
+        const BOOL isFinishSym = (strcmp(info.dli_sname, "_ZN2CA3OGL12MetalContext6finishEv") == 0 ||
+                                  strcmp(info.dli_sname, "__ZN2CA3OGL12MetalContext6finishEv") == 0 ||
+                                  strstr(info.dli_sname, "12MetalContext6finishEv") != NULL ||
+                                  strstr(info.dli_sname, "MetalContext::finish()") != NULL);
+        matched = (inQuartzCore && isFinishSym);
+    }
+    os_unfair_lock_lock(&gWsFinishCallerLock);
+    BOOL updated = NO;
+    for (uint32_t idx = 0; idx < 16u; idx++) {
+        if (gWsFinishCallerCache[idx].retAddr == retAddr) {
+            gWsFinishCallerCache[idx].verdict = matched ? 2u : 1u;
+            updated = YES;
+            break;
+        }
+    }
+    if (!updated) {
+        const uint32_t slot = gWsFinishCallerNext++ & 15u;
+        gWsFinishCallerCache[slot].retAddr = retAddr;
+        gWsFinishCallerCache[slot].verdict = matched ? 2u : 1u;
+    }
+    os_unfair_lock_unlock(&gWsFinishCallerLock);
+    return matched;
+}
+static void nvmtl_ws_finish_pipe_reap(BOOL drainAll) {
+    if (__atomic_load_n(&gWsFinishPipeOccupied, __ATOMIC_ACQUIRE) == 0u) return;
+    NVMTLCommandBuffer *reaped[NVMTL_WS_FINISH_PIPE_MAX_DEPTH] = { nil };
+    uint32_t reapCount = 0;
+    os_unfair_lock_lock(&gWsFinishPipeLock);
+    for (uint32_t idx = 0; idx < NVMTL_WS_FINISH_PIPE_MAX_DEPTH; idx++) {
+        NVMTLCommandBuffer *cand = gWsFinishPipeSlots[idx];
+        if (!cand) continue;
+        if (drainAll || __atomic_load_n(&cand->_completionReady, __ATOMIC_ACQUIRE)) {
+            reaped[reapCount++] = cand;
+            gWsFinishPipeSlots[idx] = nil;
+            uint32_t occ = __atomic_load_n(&gWsFinishPipeOccupied, __ATOMIC_RELAXED);
+            if (occ > 0u) __atomic_store_n(&gWsFinishPipeOccupied, occ - 1u, __ATOMIC_RELEASE);
+        }
+    }
+    os_unfair_lock_unlock(&gWsFinishPipeLock);
+    for (uint32_t idx = 0; idx < reapCount; idx++) {
+        nvmtl_cb_wait_completed_direct(reaped[idx]);
+        reaped[idx] = nil;
+    }
+}
+static void nvmtl_cb_wait_completed_direct(NVMTLCommandBuffer *cb) {
+    if (!cb) return;
+    const uint64_t cbt0 = nvmtl_cbt_on() ? nvmtl_cbt_now() : 0;
+    cb->_nWait++;
+    [cb->_completionCondition lock];
+    atomic_fetch_add_explicit(&cb->_completionWaiters, 1u, memory_order_relaxed);
+    while (!cb->_completionReady) [cb->_completionCondition wait];
+    atomic_fetch_sub_explicit(&cb->_completionWaiters, 1u, memory_order_relaxed);
+    const BOOL needGroupWait = cb->_callbackGroupActive || cb->_scheduledGroupActive;
+    dispatch_group_t callbackGroup = cb->_callbackGroup;
+    [cb->_completionCondition unlock];
+    if (needGroupWait && callbackGroup) dispatch_group_wait(callbackGroup, DISPATCH_TIME_FOREVER);
+    if (cbt0) nvmtl_cbt_line("W %llu %llu %llu\n", (unsigned long long)cb->_cbtSeq, (unsigned long long)cbt0, (unsigned long long)nvmtl_cbt_now());
+}
 - (BOOL)commitAndWaitUntilSubmitted {
     const BOOL ws = nvmtl_is_windowserver();
     if (ws && nvmtl_vk_vendor() == 0x1002 && nvmtl_inline_ahead_on()) _preferInlineAhead = YES;
@@ -12234,8 +13470,10 @@ static void nvmtl_late_present(void) {
     }
     const uint64_t w0 = ws ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     const BOOL full = ws && !nvmtl_ws_kernel_waits() && !amdDefer;
-    if (full) [self waitUntilCompleted]; else [self waitUntilScheduled];
+    if (full) nvmtl_cb_wait_completed_direct(self); else [self waitUntilScheduled];
     if (ws) nvmtl_ws_defer_stats(self, amdOk, amdDefer, full, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - w0);
+    if (ws) nvmtl_ws_finish_pipe_reap(NO);
+    if (ws) nvmtl_ws_pcore_tick();
     return self.status != MTLCommandBufferStatusError;
 }
 - (void)commit {
@@ -12249,6 +13487,7 @@ static void nvmtl_late_present(void) {
         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    nvmtl_vk_flush_pend_eb(&_c);
     _staticTokenBound[0] = NULL;
     nvmtl_vk_static_note(&_c, NVMTL_SET_VERTEX, NULL);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
@@ -12261,15 +13500,18 @@ static void nvmtl_late_present(void) {
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     if (!nvmtl_vk_sparse_textures_ok()) return nil;   // sparse mapping is the only thing this encoder does
+    nvmtl_vk_flush_pend_eb(&_c);
     NVMTLResourceStateCommandEncoder *e = [NVMTLResourceStateCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return [self resourceStateCommandEncoder]; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     nvmtl_g79_flush(self);
+    nvmtl_vk_flush_pend_eb(&_c);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
     nvmtl_g79_flush(self);
+    nvmtl_vk_flush_pend_eb(&_c);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)d { return [self accelerationStructureCommandEncoder]; }
@@ -12324,21 +13566,71 @@ static void nvmtl_late_present(void) {
 - (CFTimeInterval)kernelStartTime { return _legacyKernelStart; }
 - (CFTimeInterval)kernelEndTime { return _legacyKernelEnd; }
 - (void)waitUntilCompleted {
-    const uint64_t cbt0 = nvmtl_cbt_on() ? nvmtl_cbt_now() : 0;
-    _nWait++; [_completionCondition lock];
-    while (!_completionReady) [_completionCondition wait];
-    const BOOL needGroupWait = _callbackGroupActive || _scheduledGroupActive;
-    dispatch_group_t callbackGroup = _callbackGroup;
-    [_completionCondition unlock];
-    if (needGroupWait && callbackGroup) dispatch_group_wait(callbackGroup, DISPATCH_TIME_FOREVER);
-    if (cbt0) nvmtl_cbt_line("W %llu %llu %llu\n", (unsigned long long)_cbtSeq, (unsigned long long)cbt0, (unsigned long long)nvmtl_cbt_now());
+    const void *callerRet = __builtin_return_address(0);
+    BOOL forceMode = NO;
+    const uint32_t pipeDepth = nvmtl_ws_finish_pipe_config(&forceMode);
+    if (pipeDepth > 0u) {
+        const BOOL fileOff = (access("/Users/Shared/gpu/nvmtl-no-ws-finish-pipe", F_OK) == 0);
+        if (fileOff) {
+            nvmtl_cb_wait_completed_direct(self);
+            nvmtl_ws_finish_pipe_reap(YES);
+            return;
+        }
+        const BOOL callerOk = forceMode ? YES : nvmtl_ws_finish_caller_is_quartzcore_finish(callerRet);
+        const BOOL wsDeferOk = forceMode ? YES : _wsDeferSafe;
+        if (callerOk && wsDeferOk && _committed && _wsFinishPipeSafe && !_cbError &&
+            !_wsFinishUnsafe && _nPresent == 0u && _wsFwdRenderPasses >= 16u &&
+            _surfDirty.count == 0u && _wsShdDeferred.count == 0u) {
+            if ([self nvmtlWaitAllPartsSubmitted:50]) {
+                NVMTLCommandBuffer *oldCB = nil;
+                BOOL duplicateInRing = NO;
+                os_unfair_lock_lock(&gWsFinishPipeLock);
+                for (uint32_t idx = 0; idx < pipeDepth; idx++) {
+                    if (gWsFinishPipeSlots[idx] == self) {
+                        duplicateInRing = YES;
+                        break;
+                    }
+                }
+                if (!duplicateInRing) {
+                    const uint32_t slot = gWsFinishPipeCursor % pipeDepth;
+                    gWsFinishPipeCursor = (slot + 1u) % pipeDepth;
+                    oldCB = gWsFinishPipeSlots[slot];
+                    gWsFinishPipeSlots[slot] = self;
+                    if (!oldCB) {
+                        uint32_t occ = __atomic_load_n(&gWsFinishPipeOccupied, __ATOMIC_RELAXED);
+                        __atomic_store_n(&gWsFinishPipeOccupied, occ + 1u, __ATOMIC_RELEASE);
+                    }
+                }
+                os_unfair_lock_unlock(&gWsFinishPipeLock);
+                if (!duplicateInRing) {
+                    _nWait++;
+                    if (oldCB) {
+                        nvmtl_cb_wait_completed_direct(oldCB);
+                        oldCB = nil;
+                        atomic_fetch_add(&gWsFinishPipeWaitedOld, 1);
+                    }
+                    const uint64_t defN = atomic_fetch_add(&gWsFinishPipeDeferred, 1) + 1;
+                    if (defN == 1 || (defN & (defN - 1)) == 0) {
+                        nvlog("ws-finish-pipe: deferred #%llu (depth=%u, rp=%u, waited_old=%llu)",
+                              (unsigned long long)defN, pipeDepth, _wsFwdRenderPasses,
+                              (unsigned long long)atomic_load(&gWsFinishPipeWaitedOld));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    nvmtl_cb_wait_completed_direct(self);
+    nvmtl_ws_finish_pipe_reap(NO);
 }
 - (void)waitUntilScheduled {
     _nWait++;
     if (__atomic_load_n(&_scheduledNoHandlers, __ATOMIC_ACQUIRE)) return;
     if (__builtin_expect(gNVMTLActiveSchedCB == (__bridge void *)self, 0)) return;
     [_completionCondition lock];
+    atomic_fetch_add_explicit(&_completionWaiters, 1u, memory_order_relaxed);
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
+    atomic_fetch_sub_explicit(&_completionWaiters, 1u, memory_order_relaxed);
     const BOOL needGroupWait = _scheduledGroupActive;
     dispatch_group_t scheduledGroup = _scheduledGroup;
     [_completionCondition unlock];

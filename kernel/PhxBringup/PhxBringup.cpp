@@ -24,10 +24,14 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
-#include <mach/vm_param.h>
 #include <stddef.h>
 
 #include "PhxNativeABI.h"
+#include "phx_scanout_direct_abi.h"
+#include "phx_scanout_direct_core.h"
+#include "phx_alib_auto_core.h"
+#include "phx_hiq_router_core.h"
+#include "phx_bg_pacing_core.h"
 #include "rdna3_chip.h"
 #include "vcn_v4_0_5.h"
 
@@ -56,10 +60,11 @@ __attribute__((used, section("__DATA,__mod_term_func,mod_term_funcs"))) static v
 }
 
 extern "C" int proc_selfpid(void);
+extern "C" void proc_selfname(char *buf, int size);
 extern "C" int cpu_number(void);
 extern "C" void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
 
-#define PHX_KEXT_BUILD 83u
+#define PHX_KEXT_BUILD 90u
 
 // One-shot capture, off by default. No MMIO writes or GPU packet changes.
 // State: 0 idle, 1 armed, 2 copying, 3 ready, 4 reading, 5 configuring.
@@ -317,6 +322,40 @@ static SInt64 gScanoutCopies, gScanoutUsSum, gScanoutBusy, gScanoutMismatch, gSc
 static SInt64 gScanoutLateOk, gScanoutRecoveries;
 static SInt64 gScanoutTripleHits, gScanoutFlipWaitUs, gScanoutPidWaits;
 static SInt64 gScanoutP1Copies, gScanoutP1Busy;
+static int gScanoutDirect = 0;
+static int gScanoutDirectSyncMs = 0;
+static SInt64 gScanoutDirectFlips, gScanoutDirectFallbacks, gScanoutDirectBusy;
+static SInt64 gScanoutDirectStale, gScanoutDirectStaleSuperseded, gScanoutDirectReclaims, gScanoutDirectGpuWaitUs;
+static SInt64 gScanoutDirectPiggybackCommits, gScanoutDirectMmioSkipped;
+static int phxscanout_direct_sysctl SYSCTL_HANDLER_ARGS;
+static int phxscanout_direct_sync_ms_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxscanout_direct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxscanout_direct_sysctl, "I",
+            "build 85: 1 = enable Pipe 0 direct VRAM carve-out scanout (zero SDMA), 0 = legacy SDMA copy (default)");
+SYSCTL_PROC(_debug, OID_AUTO, phxscanout_direct_sync_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxscanout_direct_sync_ms_sysctl, "I",
+            "build 85: periodic SysRAM shadow sync interval in ms during direct scanout (0 = off)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectFlips,
+            "build 85: Pipe 0 frames flipped directly from carve-out slots without SDMA");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectFallbacks,
+            "build 85: direct flip misses or fallbacks to SDMA");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectBusy,
+            "build 85: direct slot acquire calls with no free slot");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_stale, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectStale,
+            "build 90: hardware-race/reset/abort stale READY direct slots invalidated before flip");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_stale_superseded, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectStaleSuperseded,
+            "build 90: READY direct slots superseded by newer acquire for same surface_id before flip");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_reclaims, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectReclaims,
+            "build 85: abandoned WRITING direct slot leases reclaimed");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_gpuwait_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectGpuWaitUs,
+            "build 85: cumulative microseconds waiting for GFX fence before direct flip");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_piggyback_commits, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectPiggybackCommits,
+            "build 89: direct scanout commits piggybacked inside PHXN_SEL_SUBMIT");
+SYSCTL_QUAD(_debug, OID_AUTO, phxscanout_direct_mmio_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanoutDirectMmioSkipped,
+            "build 89: redundant HUBP0 PCIe MMIO reads elided on direct scanout hot paths");
+static int gScanoutLightKick = 0;
+SYSCTL_INT(_debug, OID_AUTO, phxscanout_light_kick, CTLFLAG_RW | CTLFLAG_LOCKED, &gScanoutLightKick, 0,
+           "experimental: use one SDMA host-data-path flush and no BAR readbacks per kick");
 static volatile uint32_t gHdmiReqSeq = 0;
 static volatile uint32_t gHdmiSwitching = 0;
 static SInt64 gVaMaps, gVaUnmaps, gVaUsSum;
@@ -397,7 +436,9 @@ static SInt64 gPhxCppcBoostN;
 static int phxcpu_mode_sysctl SYSCTL_HANDLER_ARGS;
 static int phxcpu_epp_sysctl SYSCTL_HANDLER_ARGS;
 static int phxalib_sysctl SYSCTL_HANDLER_ARGS;
-static char gAlibStatus[192] = "never called";
+static int phxalib_auto_sysctl SYSCTL_HANDLER_ARGS;
+static volatile SInt32 gAlibAuto = 1;
+static char gAlibStatus[256] = "never called (auto=0 synced_ac=-1)";
 static int phxpm_sysctl SYSCTL_HANDLER_ARGS;
 static int phxpm_table_sysctl SYSCTL_HANDLER_ARGS;
 static char gPmStatus[192] = "never read";
@@ -420,10 +461,15 @@ static int phx_wb_fence_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_wb_fence_status_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_vbl_gate_us_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_bg_hard_ms_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_bg_pace_v2_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_bg_pace_status_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_dvfs_auto_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_dvfs_status_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_dvfs_t2_wait_us_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_dvfs_t2_dw_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_gfx_hiq_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_gfx_hiq_ready_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_gfx_hiq_status_sysctl SYSCTL_HANDLER_ARGS;
 static volatile int gBoostActive = 0;
 static int gGfxMinManual = 0;
 static int gBoostGfxMin = 1600;
@@ -484,6 +530,22 @@ static int gWbFenceEnable = 1;
 static SInt64 gWbFenceHits = 0;
 static SInt64 gWbFenceRebinds = 0;
 static SInt64 gWbFenceSdmaHits = 0;
+static volatile int gGfxHiq = 0;
+static SInt64 gHiqJobs = 0;
+static SInt64 gHiqWaitPkts = 0;
+static SInt64 gHiqFallbacks = 0;
+static SInt64 gHiqDepDone = 0;
+static SInt64 gHiqDepFbQ1 = 0;
+static SInt64 gHiqSelfFbQ1 = 0;
+static SInt64 gHiqWaitQ0Pkts = 0;
+static SInt64 gHiqWaitQ1Pkts = 0;
+static SInt64 gSurfDepCalls = 0;
+static SInt64 gSurfDepWrites = 0;
+static SInt64 gSurfDepHits = 0;
+static SInt64 gSurfDepSkips = 0;
+static SInt64 gSurfDepWaits = 0;
+static SInt64 gSurfDepOverflows = 0;
+static SInt64 gSurfDepStale = 0;
 static uint64_t gScanoutWaitEmaUs = 0;
 static int gVblGateUs = 4500;
 static int gBgHardMs = 9;
@@ -491,6 +553,26 @@ static SInt64 gVblGatedN = 0;
 static SInt64 gVblGatedUs = 0;
 static SInt64 gVblWsGatedN = 0;
 static int gVblPeriodUs = 8333;
+static int gBgPaceV2 = 1;
+static volatile uint32_t gBgAdmitting = 0;
+static volatile int gBgPaceFastGameBypass = 0;
+static volatile uint32_t gWsLastSubmitOtgFrame = 0;
+static volatile int gWsLastSubmitOtgValid = 0;
+static volatile uint32_t gWsCompletedOtgFrame = 0;
+static volatile int gWsCompletedOtgValid = 0;
+static volatile uint64_t gWsLastFlipAbs = 0;
+static volatile uint32_t gWsSmallPhaseEmaUs = 1650;
+static volatile uint32_t gWsBigPhaseEmaUs = 4000;
+static SInt64 gBgPaceV2Hits = 0;
+static SInt64 gBgPacePostFlip = 0;
+static SInt64 gBgPacePreWs = 0;
+static SInt64 gBgPaceOversize = 0;
+static SInt64 gBgPaceSoftEsc = 0;
+static SInt64 gBgPaceHardEsc = 0;
+static SInt64 gBgPaceDefuse = 0;
+static SInt64 gBgPaceGameByp = 0;
+static PhxBgPaceState gBgPaceState{};
+static const PhxBgPaceConfig kBgPaceCfg = phxBgPaceDefaultConfig();
 SYSCTL_PROC(_debug, OID_AUTO, phxpower, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxpower_sysctl, "A",
             "build 54: EC battery/AC status + Zen 5 CPPC frequency scaling telemetry");
 SYSCTL_PROC(_debug, OID_AUTO, phxcppc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxcppc_sysctl, "A",
@@ -509,8 +591,10 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxcppc_rdv_count, CTLFLAG_RD | CTLFLAG_LOCKED, &g
             "build 74: total mp_rendezvous_no_intrs calls executed by CPPC/power engine");
 SYSCTL_PROC(_debug, OID_AUTO, phxalib, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxalib_sysctl, "I",
             "build 58: 0 = \\_SB.ALIB(1) AC (SMU 0x11), 1 = DC (SMU 0x12), 2 = firmware ACAD._PSR, 3 = ACAD._STA probe, 4 = EC0.THMM(2) performance limits, 5 = EC0.THMM(1) balanced");
+SYSCTL_PROC(_debug, OID_AUTO, phxalib_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxalib_auto_sysctl, "I",
+            "build 86: auto-send \\_SB.ALIB(1) AC/DC notice to SMU on boot/wake/hotplug (1 = on [default], 0 = off)");
 SYSCTL_STRING(_debug, OID_AUTO, phxalib_status, CTLFLAG_RD | CTLFLAG_LOCKED, gAlibStatus, sizeof(gAlibStatus),
-              "build 58: the last call: mode, IOReturn, result, time");
+              "build 86: the last call: count, auto count, source, synced_ac, mode, IOReturn, result, time");
 SYSCTL_PROC(_debug, OID_AUTO, phxpm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxpm_sysctl, "I",
             "build 58: write 1 (root) to have the SMU copy its PM table (RyzenAdj --info) into memory; reads the number of copies");
 SYSCTL_PROC(_debug, OID_AUTO, phxpm_table, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxpm_table_sysctl, "S",
@@ -606,6 +690,24 @@ SYSCTL_QUAD(_debug, OID_AUTO, phx_vbl_ws_gated_n, CTLFLAG_RD | CTLFLAG_LOCKED, &
             "build 81: subset of VBL/WS gated submissions triggered by active WindowServer inflight GFX IB");
 SYSCTL_INT(_debug, OID_AUTO, phx_vbl_period_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblPeriodUs, 0,
            "build 81: live measured OTG0 display frame period in microseconds");
+SYSCTL_PROC(_debug, OID_AUTO, phx_bg_pace_v2, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phx_bg_pace_v2_sysctl, "I",
+            "build 90: VBL-coordinated background GFX pacing v2 (1 = on default, 0 = legacy build 89 path)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_bg_pace_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phx_bg_pace_status_sysctl, "A",
+            "build 90: live phx_bg_pace_v2 state, token bucket, phase EMAs, and hit/drain/escape telemetry");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bg_pace_v2_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gBgPaceV2Hits,
+            "build 90: background GFX submissions throttled by phx_bg_pace_v2");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bg_pace_postflip, CTLFLAG_RD | CTLFLAG_LOCKED, &gBgPacePostFlip,
+            "build 90: background GFX submissions admitted in safe post-flip VBL drain window");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bg_pace_soft_esc, CTLFLAG_RD | CTLFLAG_LOCKED, &gBgPaceSoftEsc,
+            "build 90: background GFX submissions admitted via single-file softEscape");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bg_pace_hard_esc, CTLFLAG_RD | CTLFLAG_LOCKED, &gBgPaceHardEsc,
+            "build 90: background GFX submissions admitted via staggered/absCap hardEscape");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bg_pace_defuse, CTLFLAG_RD | CTLFLAG_LOCKED, &gBgPaceDefuse,
+            "build 90: background GFX submissions drained via WS-stall/animation-end auto-defuse");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bg_pace_game_byp, CTLFLAG_RD | CTLFLAG_LOCKED, &gBgPaceGameByp,
+            "build 90: background GFX submissions bypassed via Tier-3 or fast foreground-game detector");
 SYSCTL_PROC(_debug, OID_AUTO, phx_dvfs_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phx_dvfs_auto_sysctl, "I",
             "build 82: 3-mode x 4-tier adaptive CPU/GPU DVFS state machine (default 1, 0 = legacy boost)");
@@ -618,6 +720,45 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_dvfs_t2_wait_us, CTLTYPE_INT | CTLFLAG_RW | CT
 SYSCTL_PROC(_debug, OID_AUTO, phx_dvfs_t2_dw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phx_dvfs_t2_dw_sysctl, "I",
             "build 83: tier 2 WindowServer dword EMA threshold (200..65536, default 2500)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_gfx_hiq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phx_gfx_hiq_sysctl, "I",
+            "build 88: zero-deadlock WindowServer GFX routing to MES high-priority q3 (0=off/single-q1, 1=on/surf-deps, 2=on/conservative-q1-fallback)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_gfx_hiq_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phx_gfx_hiq_ready_sysctl, "I",
+            "build 88: whether MES high-priority GFX queue q3 is adopted and ready (0/1)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfx_hiq_jobs, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqJobs,
+            "build 88: total WindowServer GFX submissions routed to q3");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfx_hiq_wait_pkts, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqWaitPkts,
+            "build 88: total PKT3_WAIT_REG_MEM (0x3C) cross-engine wait packets emitted on q3 (q0 Compute only)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfx_hiq_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqFallbacks,
+            "build 88: total q3 fallbacks to q1 or q0-wrap CPU-wait");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_q3_dep_done, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqDepDone,
+            "build 88: q3 submits whose q1/q0 dependencies were already retired (direct q3, zero wait)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_q3_dep_fb_q1, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqDepFbQ1,
+            "build 88: q3-eligible submits safely routed to q1 due to in-flight cross-client/hiq2 q1 dependency");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_q3_self_fb_q1, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqSelfFbQ1,
+            "build 88: q3-eligible submits safely routed to q1 due to in-flight same-client q1 submission");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_q3_wait_q0_pkts, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqWaitQ0Pkts,
+            "build 88: PKT3_WAIT_REG_MEM (0x3C) packets emitted on q3 for independent Compute queue q0");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_q3_wait_q1_pkts, CTLFLAG_RD | CTLFLAG_LOCKED, &gHiqWaitQ1Pkts,
+            "build 88: PKT3_WAIT_REG_MEM (0x3C) packets emitted on q3 for same-pipe q1 (invariant: always 0)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_surf_dep_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfDepCalls,
+            "build 87: total PHXN_SEL_SUBMIT_SURF_DEPS (26) handoff calls received");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_surf_dep_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfDepWrites,
+            "build 87: total IOSurface write sequences recorded into gSurfWriteSeq[512]");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_surf_dep_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfDepHits,
+            "build 87: total read SID lookups matched in gSurfWriteSeq[512]");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_surf_dep_skips, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfDepSkips,
+            "build 87: total q3 submits whose required dependency seq was already retired (no WAIT_REG_MEM)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_surf_dep_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfDepWaits,
+            "build 87: total q3 submits that required hardware cross-queue waiting");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_surf_dep_overflows, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfDepOverflows,
+            "build 87: total IOSurface dependency read/write overflow events");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_surf_dep_stale, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfDepStale,
+            "build 87: total expired (>100 ms) pending IOSurface dep entries discarded");
+SYSCTL_PROC(_debug, OID_AUTO, phx_gfx_hiq_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phx_gfx_hiq_status_sysctl, "A",
+            "build 88: zero-deadlock dual-GFX queue q3 runtime state, routing counters, and surf-dep telemetry");
 static void phxPowerStart(void);
 static void phxPowerStop(void);
 static void phxPowerSetPaused(bool paused);
@@ -646,38 +787,11 @@ static_assert(sizeof(PhxGfxRbFrame) == 64, "PhxGfxRbFrame must be 64 B");
 // BAR0 is 256 MiB on this machine, the UMA carve-out 6 GiB.
 // Build 51: 256 MiB visible + 512 MiB GTT hit vram_full during 4K HDR playback (41.5 MB per FP16 display surface);
 // raise budgets since all BOs are system RAM pages anyway.
-static uint64_t gVisTotal = 1536ull << 20;
-static uint64_t gHiTotal = 2048ull << 20;
-static uint64_t gGttCap = 1536ull << 20;
-static uint64_t gGttMaxBo = 512ull << 20;
-static uint64_t gHostCap = 4096ull << 20;
-static uint64_t gHostMaxBo = 1024ull << 20;
-
-static void phxInitPoolBudgets() {
-    const uint64_t hostRam = max_mem;
-    if (hostRam >= (24ull << 30)) {
-        gVisTotal = 1536ull << 20;
-        gHiTotal = 2048ull << 20;
-        gGttCap = 1536ull << 20;
-        gGttMaxBo = 512ull << 20;
-        gHostCap = 4096ull << 20;
-        gHostMaxBo = 1024ull << 20;
-    } else if (hostRam >= (12ull << 30)) {
-        gVisTotal = 768ull << 20;
-        gHiTotal = 1024ull << 20;
-        gGttCap = 768ull << 20;
-        gGttMaxBo = 384ull << 20;
-        gHostCap = 2048ull << 20;
-        gHostMaxBo = 512ull << 20;
-    } else {
-        gVisTotal = 512ull << 20;
-        gHiTotal = 512ull << 20;
-        gGttCap = 512ull << 20;
-        gGttMaxBo = 256ull << 20;
-        gHostCap = 1024ull << 20;
-        gHostMaxBo = 256ull << 20;
-    }
-}
+static constexpr uint64_t kVisTotal = 1536ull << 20;
+static constexpr uint64_t kHiTotal = 2048ull << 20;
+static constexpr uint64_t kGttCap = 1536ull << 20;
+static constexpr uint64_t kGttMaxBo = 512ull << 20;
+static constexpr uint64_t kHostCap = 4096ull << 20, kHostMaxBo = 1024ull << 20;   // host imports, per client
 static constexpr uint64_t kVaMask = (1ull << 48) - 1;
 static constexpr int kMaxMaps = 4096;
 
@@ -719,8 +833,16 @@ public:
     bool gpuReady() const {
         return __atomic_load_n(&gq[0].ready, __ATOMIC_ACQUIRE) ||
                __atomic_load_n(&gq[1].ready, __ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE) ||
                __atomic_load_n(&suspended, __ATOMIC_ACQUIRE);
     }
+    bool gfxHiqReady() const {
+        return __atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE) && !__atomic_load_n(&suspended, __ATOMIC_ACQUIRE);
+    }
+    IOReturn recordPendingSurfDeps(int32_t callerPid, uint64_t kernelTid, const phxn_submit_surf_deps_in *inReq);
+    int gfxHiqStatusDump(struct sysctl_req *req) const;
+    int bgPaceStatusDump(struct sysctl_req *req) const;
+    void resetBgPaceState();
     bool isSuspended() const { return __atomic_load_n(&suspended, __ATOMIC_ACQUIRE); }
     void abortVcnResumeWait();
     // build 60: a GFX or compute submission has not signalled its fence yet (lock-free, as gpuRetiredGfxCompute)
@@ -731,6 +853,7 @@ public:
     void vmidFree(uint32_t vmid, uint64_t lastSeq);
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, bool readOnly = false,
                    bool noCpu = false);
+    IOReturn vmMapLocal(uint32_t handle, uint64_t va, uint64_t phys, uint64_t size);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
     // Build 42: VCN 4.0.5 (Strix Point's video engine). `mesboot vcn up` powers it up, has the PSP load its firmware
@@ -784,6 +907,22 @@ public:
     void scanoutRelease();   // the firmware's frame back on the panel (the caller copies by CPU from now on)
     void scanoutReleasePipe(uint32_t pipeIdx);
     void scanoutResetPipe(uint32_t pipeIdx);
+    IOReturn scanoutFlipDirect(PhxScanFlipDirectArgs *args);
+    void onDirectToggle(int newVal);
+    IOReturn directBindSlots(task_t callerTask, int32_t callerPid, bool callerPriv, IOUserClient *client,
+                             const phxn_scanout_bind_in *inReq, phxn_scanout_bind_out *outResp);
+    bool matchDirectSlot(task_t callerTask, int32_t callerPid, uint64_t va, uint64_t size,
+                         uint32_t *slotOut, uint64_t *physOut);
+    IOReturn directAcquire(task_t callerTask, int32_t callerPid,
+                           const phxn_scanout_acquire_in *inReq, phxn_scanout_acquire_out *outResp);
+    IOReturn directCommit(task_t callerTask, int32_t callerPid,
+                          const phxn_scanout_commit_in *inReq, phxn_scanout_commit_out *outResp);
+    IOReturn directCommitWithSeq(task_t callerTask, int32_t callerPid,
+                                 const phxn_scanout_commit_in *inReq, uint64_t resolvedSeq,
+                                 phxn_scanout_commit_out *outResp);
+    IOReturn directAbort(task_t callerTask, int32_t callerPid, const phxn_scanout_abort_in *inReq);
+    void onDirectClientClose(task_t callerTask, int32_t callerPid, IOUserClient *client, bool hadLocalVram);
+    uint64_t latestGfxSeqForPid(int32_t pid) const;
     IOReturn setHdmiState(const phx_hdmi_state &inState);
     IOReturn getHdmiState(phx_hdmi_state *outState);
     IOReturn getHdmiStateV1(phx_hdmi_state_v1 *outState);
@@ -826,6 +965,7 @@ private:
     static constexpr uint32_t kWbOffCompute = 0x000u;
     static constexpr uint32_t kWbOffGfx = 0x040u;
     static constexpr uint32_t kWbOffSdma = 0x080u;
+    static constexpr uint32_t kWbOffGfxHi = 0x0C0u;
     IOBufferMemoryDescriptor *wbFenceBuf{nullptr};
     volatile uint8_t *wbFenceKva{nullptr};
     uint64_t wbFencePhys{0};
@@ -847,7 +987,6 @@ private:
     // Firmware bring-up regions (set when the ring is created): TMR the PSP copies firmware into, and fw_buf
     // where the CPU stages ucode for LOAD_IP_FW. Offsets are VRAM byte offsets, Mc the matching MC addresses.
     uint64_t tmrOff{0}, tmrMc{0}, tmrSize{0};
-    uint64_t fTmrOff{0}, fTmrSize{0}, fCursorOff{0};
     uint64_t fwBufOff{0}, fwBufMc{0}, fwBufSize{0};
     bool tmrSetUp{false};
     // E8 state: the adopted queues (ring/wb/fence are VRAM byte offsets reached through BAR0) and the VMID 8
@@ -869,9 +1008,42 @@ private:
         uint32_t wbSlotOff;
         volatile bool wbActive;
         uint64_t cachedFence;
+        uint64_t lastSubmittedSeq;
         uint32_t gen;
     };
-    GpuQueue gq[3]{};                 // compute, gfx, VCN (build 42)
+    GpuQueue gq[4]{};                 // 0: compute, 1: gfx_norm, 2: VCN (build 42), 3: gfx_hi (build 87)
+    struct SurfWriteEntry {
+        uint32_t sid;
+        uint32_t queueIdx;
+        uint64_t writeSeq;
+    };
+    static constexpr uint32_t kSurfWriteSlots = 512u;
+    static constexpr uint32_t kPendingDepSlots = 32u;
+    static constexpr uint64_t kPendingDepExpireNs = 100000000ull;
+    struct PendingSurfDeps {
+        bool valid;
+        int32_t pid;
+        uint32_t flags;
+        uint64_t kernelTid;
+        uint64_t userTag;
+        uint64_t stampNs;
+        uint32_t readCount;
+        uint32_t writeCount;
+        uint32_t readSids[PHXN_SURF_DEPS_MAX_READ];
+        uint32_t writeSids[PHXN_SURF_DEPS_MAX_WRITE];
+    };
+    SurfWriteEntry gSurfWriteSeq[kSurfWriteSlots]{};
+    uint64_t gSurfOverflowSeqQ0{0};
+    uint64_t gSurfOverflowSeqQ1{0};
+    IOLock *surfDepLock{nullptr};
+    IOLock *bgPaceLock{nullptr};
+    PendingSurfDeps gPendingDeps[kPendingDepSlots]{};
+    void clearSurfDepsStateLocked();
+    bool takePendingSurfDeps(int32_t callerPid, uint64_t kernelTid, PendingSurfDeps *outDeps);
+    void recordSurfWriteLocked(uint32_t sid, uint32_t queueIdx, uint64_t seq);
+    void lookupSurfWriteLocked(uint32_t sid, uint64_t *depQ0, uint64_t *depQ1, bool *hitOut) const;
+    bool queueHasRoomLocked(GpuQueue &queueRef, uint32_t need);
+    bool waitQueueSeqBounded(const GpuQueue &queueRef, uint64_t targetSeq, uint32_t maxMs) const;
     static void profRecord(GpuQueue &q, uint32_t n, const uint32_t *ibDw) {
         uint32_t dw = 0;
         for (uint32_t i = 0; i < n; i++)
@@ -888,6 +1060,14 @@ private:
     mutable uint32_t mmhubDirty{0};   // build 52: VMIDs whose MMHUB TLB flush was deferred while VCN was idle
     uint32_t vcnFw{0};
     uint64_t gSeq{0};
+    struct PidGfxSeq {
+        int32_t pid;
+        uint64_t seq;
+        uint64_t tick;
+    };
+    static constexpr uint32_t kPidGfxSeqSlots = 8u;
+    PidGfxSeq pidGfxSeq[kPidGfxSeqSlots]{};
+    uint64_t pidGfxSeqTick{0};
     void syncQueueWbModeLocked(GpuQueue &queueRef, bool wantWb);
     uint64_t queueFence(const GpuQueue &q) const;
     uint64_t gpuRetiredGfxCompute() const;
@@ -895,8 +1075,8 @@ private:
     void countGfxInflight(int32_t wsPid, uint32_t *bgOut, uint32_t *wsOut) const;
     uint32_t countGfxBgInflight(int32_t wsPid) const;
     void noteOtgVblSample();
-    bool timeToNextVblUs(uint64_t *remainingUsOut, uint64_t *periodUsOut) const;
-    void throttleBgGfxSubmit() const;
+    bool timeToNextVblUs(uint64_t *remainingUsOut, uint64_t *periodUsOut, uint32_t *otgFrameOut = nullptr) const;
+    bool throttleBgGfxSubmit(uint32_t submitDw) const;
     mutable uint32_t otgLastFrameCount{0};
     mutable uint32_t otgLastVtot{0};
     mutable uint64_t otgLastSampleAbs{0};
@@ -922,7 +1102,7 @@ private:
     VmCtx vm[kMaxCtx]{};
     struct HwVmid {
         uint32_t ctx;                     // handle of the context it points at, 0 = free
-        uint64_t lastSeqQ[3], lastUse;    // build 67: its newest submission on each queue; when it was last bound or used
+        uint64_t lastSeqQ[4], lastUse;    // build 67/87: its newest submission on each queue (0..3); when last bound/used
     };
     HwVmid hwv[8]{};
     uint64_t hwTick{0};
@@ -958,11 +1138,35 @@ private:
         uint32_t gopHi{0};
         uint32_t gopLo{0};
         uint64_t gopOff{~0ull};
+        uint32_t scanWidth{0};
+        uint32_t scanHeight{0};
+        uint32_t scanPitch{0};
         uint64_t scanBytes{0};
+        uint64_t lastProgMc{0};
+        uint64_t knownInUseMc{0};
+        bool lastProgMcValid{false};
+        bool knownInUseValid{false};
         uint64_t blitTick{0};
         BlitSrc blitSrc[kBlitSlots]{};
     };
     ScanPipeState pipe[kScanPipeCount]{};
+    struct DirectBind {
+        task_t task{nullptr};
+        int32_t pid{0};
+        bool active{false};
+        uint64_t va[PHX_SCANOUT_DIRECT_SLOT_COUNT]{};
+        uint64_t size{0};
+        IOUserClient *binderClient{nullptr};
+    };
+    DirectBind directBind{};
+    PhxScanoutDirectEngine directEngine{};
+    char directCommitEvent{0};
+    static constexpr uint32_t kSnapNeedPending = (1u << 0);
+    static constexpr uint32_t kSnapForceHwRead = (1u << 1);
+    PhxDirectHwSnap snapshotPipe0HwLocked(uint32_t snapFlags = (kSnapNeedPending | kSnapForceHwRead));
+    void applyDirectStats(const PhxDirectStatsDelta &delta);
+    static uint64_t monotonicNowNs();
+    static bool isDirectCallerAllowed(int32_t callerPid, bool callerPriv);
     IOLock *sdmaLock{nullptr};
     IOLock *hdmiLock{nullptr};
     phx_hdmi_state fHdmiState{};
@@ -975,8 +1179,6 @@ private:
     volatile uint32_t pipe1Switching{0};
     bool hdmiExtDisabled{false};
     bool pipe1Mapped{false};
-    uint64_t scanBufOff[kScanPipeCount][3]{};
-    uint64_t scanBufCap[kScanPipeCount]{};
     // Debug window past the BAR (build 41): the BAR shows the first 256 MiB of the 4 GiB carve-out under macOS, and
     // DMCUB's inbox (the 120 Hz work) sits at its top. One 1 MiB chunk mapped uncached at a time, for the debug
     // VRAM read/write selectors only (never from the display path).
@@ -990,7 +1192,7 @@ private:
     const char *sdmaBroken{nullptr};
     uint32_t sdWp{0}, sdSeq{0}, sdTimeoutRun{0};
     void blitReleaseAll();
-    bool blitSetup(uint32_t reqPipeIdx, uint64_t reqBytes = 0);
+    bool blitSetup(uint32_t reqPipeIdx);
     bool scanSetup(uint32_t pipeIdx, uint64_t bytes, uint64_t gopOffIn);
     bool sdmaStart();
     void sdmaStop(bool reset);
@@ -1002,7 +1204,6 @@ private:
     IOReturn sdmaFailLocked(const char *why, IOReturn retVal);
     IOReturn dispatchScanoutCopy(uint32_t pipeIdx, IOMemoryDescriptor *src, uint64_t bytes, uint64_t staticOff,
                                  void *argsPtr);
-    IOReturn vmMapLocal(uint32_t handle, uint64_t va, uint64_t phys, uint64_t size);
     volatile uint32_t &vram32(uint64_t off) const {
         return *reinterpret_cast<volatile uint32_t *>(fbAperKva + off);
     }
@@ -1044,6 +1245,10 @@ private:
         bool ro;                  // build 50: a host import wired read-only (GPU maps it without WRITE)
         bool noCpu;
         uint32_t vaBusy;
+        bool localVram;           // build 85: direct scanout carve-out VRAM slot BO (md == nullptr)
+        uint64_t localPhys;
+        uint32_t localSlot;
+        bool isOccupied() const { return md != nullptr || localVram; }
     };
     struct Map {
         bool used;
@@ -1059,6 +1264,11 @@ private:
     IOReturn doBoCreate(IOExternalMethodArguments *a);
     IOReturn doBoFree(IOExternalMethodArguments *a);
     IOReturn doBoImportHost(IOExternalMethodArguments *a);
+    IOReturn doScanoutBindSlots(IOExternalMethodArguments *a);
+    IOReturn doScanoutAcquire(IOExternalMethodArguments *a);
+    IOReturn doScanoutCommit(IOExternalMethodArguments *a);
+    IOReturn doScanoutAbort(IOExternalMethodArguments *a);
+    IOReturn doSubmitSurfDeps(IOExternalMethodArguments *a);
     void boRelease(Bo &b);
     IOReturn doGemVa(IOExternalMethodArguments *a);
     IOReturn doCtx(IOExternalMethodArguments *a);
@@ -1108,6 +1318,8 @@ private:
     bool ctx[PHXN_MAX_CTX + 1]{};
     uint64_t visUsed{0}, hiUsed{0}, gttUsed{0}, hostUsed{0};
     task_t task{nullptr};
+    int32_t clientPid{0};
+    bool hasLocalVramBo{false};
     uint64_t emitted{0};
     uint32_t pendFenceHandle{0}, pendFenceOffset{0};
     uint64_t pendFenceSeq{0};
@@ -1156,7 +1368,6 @@ bool PhxBringup::start(IOService *provider) {
         }
     }
     pci->retain();
-    phxInitPoolBudgets();
     {   // the GPU must be a bus master before it can DMA to/from system memory (page tables, user BOs)
         uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
         setProperty("phx-pci-cmd-before", cmd, 16);
@@ -1177,6 +1388,9 @@ bool PhxBringup::start(IOService *provider) {
     initWbFencePage();
     smuLock = IOLockAlloc();
     gpuLock = IOLockAlloc();
+    surfDepLock = IOLockAlloc();
+    bgPaceLock = IOLockAlloc();
+    phxBgPaceStateInit(&gBgPaceState, kBgPaceCfg);
     sdmaLock = IOLockAlloc();
     hdmiLock = IOLockAlloc();
     for (uint32_t pipeIdx = 0; pipeIdx < kScanPipeCount; pipeIdx++)
@@ -1224,6 +1438,7 @@ bool PhxBringup::start(IOService *provider) {
     }
     setProperty("phx-build", PHX_KEXT_BUILD, 32);
     setProperty("phx-chip", chip->name);
+    setProperty("phx-gfx-hiq", 0ull, 32);
     setProperty("phx-scanout-copy", "sdma");
     setProperty("phx-hdmi-ext-disabled", hdmiExtDisabled);
     setProperty("phx-hdmi-online", false);
@@ -1260,9 +1475,6 @@ bool PhxBringup::start(IOService *provider) {
     setProperty("phx-debug", debug);
     setProperty("phx-fb-aper-phys", fbAperPhys, 64);
     setProperty("phx-fb-aper-len", fbAperLen, 64);
-    setProperty("phx-vram-tmr-off", fTmrOff, 64);
-    setProperty("phx-vram-tmr-size", fTmrSize, 64);
-    setProperty("phx-vram-cursor-off", fCursorOff, 64);
     if (!gGvaxLock)
         gGvaxLock = IOLockAlloc();
     if (gGvaxLock && !gGvaxNotifier) {
@@ -1289,7 +1501,7 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
         isSleeping = true;
         didSleep = true;
         OSIncrementAtomic(&gSleepCount);
-        if (gpuLock && (gq[0].ready || gq[1].ready)) {
+        if (gpuLock && (gq[0].ready || gq[1].ready || gq[3].ready)) {
             for (int sleepIter = 0; sleepIter < 2000 && gpuRetired() < __atomic_load_n(&gSeq, __ATOMIC_ACQUIRE); sleepIter++)
                 IOSleep(1);
             IOLockLock(gpuLock);
@@ -1301,9 +1513,12 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
             __atomic_store_n(&gq[0].ready, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gq[1].ready, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gq[2].ready, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gq[3].ready, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gq[0].wbActive, false, __ATOMIC_RELEASE);
             __atomic_store_n(&gq[1].wbActive, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gq[3].wbActive, false, __ATOMIC_RELEASE);
             __atomic_store_n(&wbGartBound, false, __ATOMIC_RELEASE);
+            clearSurfDepsStateLocked();
             vcnHub = false;
             mmhubDirty = 0;
             IOLockUnlock(gpuLock);
@@ -1325,10 +1540,30 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
             for (uint32_t pipeIdx = 0; pipeIdx < kScanPipeCount; pipeIdx++) {
                 pipe[pipeIdx].scanFront = -1;
                 pipe[pipeIdx].scanPrevFront = -1;
+                pipe[pipeIdx].lastProgMc = 0;
+                pipe[pipeIdx].knownInUseMc = 0;
+                pipe[pipeIdx].lastProgMcValid = false;
+                pipe[pipeIdx].knownInUseValid = false;
             }
+            {
+                PhxDirectStatsDelta resetDelta{};
+                directEngine.onResetAll(true, resetDelta);
+                applyDirectStats(resetDelta);
+                IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+            }
+            pipe[0].scanWidth = 0;
+            pipe[0].scanHeight = 0;
+            pipe[0].scanPitch = 0;
+            pipe[0].scanBytes = 0;
+            pipe[0].gopHi = 0;
+            pipe[0].gopLo = 0;
+            pipe[0].gopOff = ~0ull;
             pipe[1].gopHi = 0;
             pipe[1].gopLo = 0;
             pipe[1].gopOff = 0;
+            pipe[1].scanWidth = 0;
+            pipe[1].scanHeight = 0;
+            pipe[1].scanPitch = 0;
             pipe[1].scanBytes = 0;
             __atomic_store_n(&pipe1Switching, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gHdmiSwitching, 0u, __ATOMIC_RELEASE);
@@ -1345,6 +1580,11 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
             IOLockUnlock(hdmiLock);
         }
         setProperty("phx-hdmi-switching", false);
+        __atomic_store_n(&gWsLastSubmitOtgValid, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWsCompletedOtgValid, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWsLastFlipAbs, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBgPaceFastGameBypass, 0, __ATOMIC_RELEASE);
+        resetBgPaceState();
         phxPowerSetPaused(true);
     } else if (didSleep) {
         isSleeping = false;
@@ -1419,6 +1659,7 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxvcn_jobs);
         sysctl_unregister_oid(&sysctl__debug_phxvcn_bar0_skips);
         sysctl_unregister_oid(&sysctl__debug_phxscanout_verify);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_light_kick);
         sysctl_unregister_oid(&sysctl__debug_phxscanout_state);
         sysctl_unregister_oid(&sysctl__debug_phxscanout_copies);
         sysctl_unregister_oid(&sysctl__debug_phxscanout_us_sum);
@@ -1437,6 +1678,17 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxscanout_p1_copies);
         sysctl_unregister_oid(&sysctl__debug_phxscanout_p1_state);
         sysctl_unregister_oid(&sysctl__debug_phxscanout_p1_busy);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_sync_ms);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_flips);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_fallbacks);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_busy);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_stale);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_stale_superseded);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_reclaims);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_gpuwait_us);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_piggyback_commits);
+        sysctl_unregister_oid(&sysctl__debug_phxscanout_direct_mmio_skipped);
         sysctl_unregister_oid(&sysctl__debug_phx_hdmi_req_seq);
         sysctl_unregister_oid(&sysctl__debug_phx_hdmi_switching);
         sysctl_unregister_oid(&sysctl__debug_phxva_maps);
@@ -1460,6 +1712,7 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxcpu_mode);
         sysctl_unregister_oid(&sysctl__debug_phxcpu_epp);
         sysctl_unregister_oid(&sysctl__debug_phxalib);
+        sysctl_unregister_oid(&sysctl__debug_phxalib_auto);
         sysctl_unregister_oid(&sysctl__debug_phxalib_status);
         sysctl_unregister_oid(&sysctl__debug_phxpm);
         sysctl_unregister_oid(&sysctl__debug_phxpm_table);
@@ -1501,10 +1754,36 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_vbl_gated_us);
         sysctl_unregister_oid(&sysctl__debug_phx_vbl_ws_gated_n);
         sysctl_unregister_oid(&sysctl__debug_phx_vbl_period_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_v2);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_status);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_v2_hits);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_postflip);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_soft_esc);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_hard_esc);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_defuse);
+        sysctl_unregister_oid(&sysctl__debug_phx_bg_pace_game_byp);
         sysctl_unregister_oid(&sysctl__debug_phx_dvfs_auto);
         sysctl_unregister_oid(&sysctl__debug_phx_dvfs_status);
         sysctl_unregister_oid(&sysctl__debug_phx_dvfs_t2_wait_us);
         sysctl_unregister_oid(&sysctl__debug_phx_dvfs_t2_dw);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_hiq);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_hiq_ready);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_hiq_jobs);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_hiq_wait_pkts);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_hiq_fallbacks);
+        sysctl_unregister_oid(&sysctl__debug_phx_q3_dep_done);
+        sysctl_unregister_oid(&sysctl__debug_phx_q3_dep_fb_q1);
+        sysctl_unregister_oid(&sysctl__debug_phx_q3_self_fb_q1);
+        sysctl_unregister_oid(&sysctl__debug_phx_q3_wait_q0_pkts);
+        sysctl_unregister_oid(&sysctl__debug_phx_q3_wait_q1_pkts);
+        sysctl_unregister_oid(&sysctl__debug_phx_surf_dep_calls);
+        sysctl_unregister_oid(&sysctl__debug_phx_surf_dep_writes);
+        sysctl_unregister_oid(&sysctl__debug_phx_surf_dep_hits);
+        sysctl_unregister_oid(&sysctl__debug_phx_surf_dep_skips);
+        sysctl_unregister_oid(&sysctl__debug_phx_surf_dep_waits);
+        sysctl_unregister_oid(&sysctl__debug_phx_surf_dep_overflows);
+        sysctl_unregister_oid(&sysctl__debug_phx_surf_dep_stale);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfx_hiq_status);
         gSysctlUp = 0;
     }
     if (pipe[0].lock && pipe[1].lock && sdmaLock) {
@@ -1559,6 +1838,7 @@ void PhxBringup::stop(IOService *provider) {
     __atomic_store_n(&gq[0].ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gq[1].ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gq[2].ready, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gq[3].ready, false, __ATOMIC_RELEASE);
     vcnHub = false;
     mmhubDirty = 0;
     for (VmCtx &c : vm) {
@@ -1574,6 +1854,14 @@ void PhxBringup::stop(IOService *provider) {
     if (gpuLock) {
         IOLockFree(gpuLock);
         gpuLock = nullptr;
+    }
+    if (surfDepLock) {
+        IOLockFree(surfDepLock);
+        surfDepLock = nullptr;
+    }
+    if (bgPaceLock) {
+        IOLockFree(bgPaceLock);
+        bgPaceLock = nullptr;
     }
     if (doorbellMap) {
         doorbellKva = 0;
@@ -1615,27 +1903,6 @@ void PhxBringup::readFbLayout() {
     setProperty("phx-fb-mc-base", fbMcBase, 64);
     setProperty("phx-fb-size", fbSize, 64);
     setProperty("phx-fb-phys", fbPhys, 64);
-    static constexpr uint64_t kCursorReserveOff = 0x06400000ull;
-    static constexpr uint64_t kCursorReserveSize = 0x80000ull;
-    if (fbAperLen >= kCursorReserveOff + kCursorReserveSize)
-        fCursorOff = kCursorReserveOff;
-    else
-        fCursorOff = 0ull;
-    if (chip->id == RDNA3_CHIP_STRIX_POINT) {
-        if (fbSize >= 0x40000000ull)
-            fTmrOff = fbSize - 0x20000000ull;
-        else if (fbSize > 0x0A000000ull)
-            fTmrOff = (fbSize - 0x0A000000ull) & ~0x1FFFFFull;
-        else
-            fTmrOff = 0ull;
-        fTmrSize = 0ull;
-    } else {
-        fTmrOff = PHX_VRAM_TMR_OFF;
-        fTmrSize = 0ull;
-    }
-    setProperty("phx-vram-tmr-off", fTmrOff, 64);
-    setProperty("phx-vram-tmr-size", fTmrSize, 64);
-    setProperty("phx-vram-cursor-off", fCursorOff, 64);
     // About This Mac / System Information name the GPU from the PCI device's "model" and size its memory from
     // "VRAM,totalMB"; without them the 780M read "Display, 15 MB" (the boot framebuffer)
     if (OSData *m = OSData::withBytes(chip->model, static_cast<unsigned>(strlen(chip->model) + 1))) {
@@ -1651,7 +1918,6 @@ void PhxBringup::clearRing() {
     cmdOff = cmdMc = fenceOff = fenceMc = 0;
     fenceCounter = 0;
     tmrOff = tmrMc = tmrSize = 0;
-    fTmrSize = 0;
     fwBufOff = fwBufMc = fwBufSize = 0;
     tmrSetUp = false;
 }
@@ -1927,7 +2193,7 @@ uint32_t PhxBringup::vmidAlloc() {
 // asked gpuRetired() instead, so one hung VCN job (any client's) pinned all eight VMIDs for good. A wedged VCN queue's
 // fence never moves: the VMIDs its jobs ran in stay out of use, which is what they must (MMHUB may still reach them).
 bool PhxBringup::hwvIdle(const HwVmid &hwSlot) const {
-    for (int queueIdx = 0; queueIdx < 3; queueIdx++) {
+    for (int queueIdx = 0; queueIdx < 4; queueIdx++) {
         const GpuQueue &queueRef = gq[queueIdx];
         const uint64_t targetSeq = hwSlot.lastSeqQ[queueIdx];
         if (!queueRef.ready || targetSeq == 0ull)
@@ -1982,7 +2248,7 @@ uint32_t PhxBringup::vmBindTry(uint32_t handle) {
     if (h.ctx)
         vm[h.ctx - 1].hw = 0;
     h.ctx = handle;
-    h.lastSeqQ[0] = h.lastSeqQ[1] = h.lastSeqQ[2] = 0;
+    h.lastSeqQ[0] = h.lastSeqQ[1] = h.lastSeqQ[2] = h.lastSeqQ[3] = 0;
     h.lastUse = now;
     const uint32_t vmid = kFirstUserVmid + static_cast<uint32_t>(pick);
     c.hw = vmid;
@@ -2086,7 +2352,8 @@ void PhxBringup::initWbFencePage() {
 
 bool PhxBringup::ensureWbGartBoundLocked() {
     const bool anyQueueWb = __atomic_load_n(&gq[0].wbActive, __ATOMIC_ACQUIRE) ||
-                            __atomic_load_n(&gq[1].wbActive, __ATOMIC_ACQUIRE);
+                            __atomic_load_n(&gq[1].wbActive, __ATOMIC_ACQUIRE) ||
+                            __atomic_load_n(&gq[3].wbActive, __ATOMIC_ACQUIRE);
     if (!wbFenceKva || !wbFencePhys || !mmioBase || !fbAperKva || !fbPhys || !chip) {
         if (!anyQueueWb)
             __atomic_store_n(&wbGartBound, false, __ATOMIC_RELEASE);
@@ -2168,6 +2435,11 @@ bool PhxBringup::ensureWbGartBoundLocked() {
 void PhxBringup::syncQueueWbModeLocked(GpuQueue &queueRef, bool wantWb) {
     if (queueRef.vcn || !queueRef.ready)
         return;
+    const bool hiqLocksNormal = (__atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE) != 0) ||
+                                (__atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE) &&
+                                 __atomic_load_n(&gq[3].head, __ATOMIC_ACQUIRE) != __atomic_load_n(&gq[3].tail, __ATOMIC_ACQUIRE));
+    if (hiqLocksNormal && (&queueRef == &gq[1] || &queueRef == &gq[0]))
+        return;
     const bool curWb = __atomic_load_n(&queueRef.wbActive, __ATOMIC_ACQUIRE);
     if (curWb == wantWb)
         return;
@@ -2208,10 +2480,15 @@ void PhxBringup::applyWbFencePolicy() {
         const bool wantWb = enableCfg && gartOk && wbFenceKva != nullptr;
         syncQueueWbModeLocked(gq[0], wantWb);
         syncQueueWbModeLocked(gq[1], wantWb);
-        const bool q0Aligned = !gq[0].ready || (__atomic_load_n(&gq[0].wbActive, __ATOMIC_ACQUIRE) == wantWb);
-        const bool q1Aligned = !gq[1].ready || (__atomic_load_n(&gq[1].wbActive, __ATOMIC_ACQUIRE) == wantWb);
+        syncQueueWbModeLocked(gq[3], wantWb);
+        const bool hiqLocksNormal = (__atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE) != 0) ||
+                                    (__atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE) &&
+                                     __atomic_load_n(&gq[3].head, __ATOMIC_ACQUIRE) != __atomic_load_n(&gq[3].tail, __ATOMIC_ACQUIRE));
+        const bool q0Aligned = hiqLocksNormal || !gq[0].ready || (__atomic_load_n(&gq[0].wbActive, __ATOMIC_ACQUIRE) == wantWb);
+        const bool q1Aligned = hiqLocksNormal || !gq[1].ready || (__atomic_load_n(&gq[1].wbActive, __ATOMIC_ACQUIRE) == wantWb);
+        const bool q3Aligned = !gq[3].ready || (__atomic_load_n(&gq[3].wbActive, __ATOMIC_ACQUIRE) == wantWb);
         IOLockUnlock(gpuLock);
-        if (q0Aligned && q1Aligned)
+        if (q0Aligned && q1Aligned && q3Aligned)
             return;
         IOSleep(1);
     }
@@ -2223,6 +2500,8 @@ int PhxBringup::wbFenceStatusDump(struct sysctl_req *req) const {
     const int boundNow = __atomic_load_n(&wbGartBound, __ATOMIC_ACQUIRE) ? 1 : 0;
     const int q0Wb = __atomic_load_n(&gq[0].wbActive, __ATOMIC_ACQUIRE) ? 1 : 0;
     const int q1Wb = __atomic_load_n(&gq[1].wbActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+    const int q3Wb = __atomic_load_n(&gq[3].wbActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+    const int q3Ready = __atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE) ? 1 : 0;
     const int sdmaAllowed = __atomic_load_n(&sdWbAllowed, __ATOMIC_ACQUIRE) ? 1 : 0;
     const int sdmaWb = (enabledCfg && boundNow && sdmaAllowed && wbFenceKva != nullptr) ? 1 : 0;
     const SInt64 rebindsVal = __atomic_load_n(&gWbFenceRebinds, __ATOMIC_RELAXED);
@@ -2230,8 +2509,8 @@ int PhxBringup::wbFenceStatusDump(struct sysctl_req *req) const {
     const SInt64 sdmaHitsVal = __atomic_load_n(&gWbFenceSdmaHits, __ATOMIC_RELAXED);
     int outLen = snprintf(
         outBuf, sizeof(outBuf),
-        "build=%u enabled=%d bound=%d q0_wb=%d q1_wb=%d q2_vcn_wb=0 sdma_wb=%d rebinds=%lld hits=%lld sdma_hits=%lld gart_va=0x%llx phys=0x%llx",
-        PHX_KEXT_BUILD, enabledCfg, boundNow, q0Wb, q1Wb, sdmaWb,
+        "build=%u enabled=%d bound=%d q0_wb=%d q1_wb=%d q2_vcn_wb=0 q3_wb=%d q3_ready=%d sdma_wb=%d rebinds=%lld hits=%lld sdma_hits=%lld gart_va=0x%llx phys=0x%llx",
+        PHX_KEXT_BUILD, enabledCfg, boundNow, q0Wb, q1Wb, q3Wb, q3Ready, sdmaWb,
         static_cast<long long>(rebindsVal), static_cast<long long>(hitsVal),
         static_cast<long long>(sdmaHitsVal),
         static_cast<unsigned long long>(wbGartVa), static_cast<unsigned long long>(wbFencePhys));
@@ -2245,10 +2524,10 @@ int PhxBringup::wbFenceStatusDump(struct sysctl_req *req) const {
 IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     if (!fbAper || !doorbellMap || !mmio || !fbMcBase || !gpuLock)
         return kIOReturnNotReady;
-    // in[5] = fence offset | queue index (0 compute, 1 gfx): the fence is 8-byte aligned, so bit 0 is free
-    const uint64_t qRingOff = in[0], ringDw = in[1], wbOff = in[2], dbByte = in[3], wptr = in[4], qFenceOff = in[5] & ~1ull;
-    const uint32_t qi = static_cast<uint32_t>(in[5] & 1);
-    if (ringDw < 256 || ringDw > 65536 || (ringDw & (ringDw - 1)) || (qRingOff & 0xFF) ||
+    // in[5] = fence offset | queue index (0 compute, 1 gfx, 3 gfx_hi): fence is 8-byte aligned, so bits 0..2 are free
+    const uint64_t qRingOff = in[0], ringDw = in[1], wbOff = in[2], dbByte = in[3], wptr = in[4], qFenceOff = in[5] & ~7ull;
+    const uint32_t qi = static_cast<uint32_t>(in[5] & 3ull);
+    if (qi == 2u || ringDw < 256 || ringDw > 65536 || (ringDw & (ringDw - 1)) || (qRingOff & 0xFF) ||
         qRingOff + ringDw * 4 > fbAperLen || (wbOff & 7) || wbOff + 32 > fbAperLen || qFenceOff == 0 || (qFenceOff & 7) ||
         qFenceOff + 8 > fbAperLen || (dbByte & 7) || dbByte + 8 > doorbellMap->getLength())
         return kIOReturnBadArgument;
@@ -2276,17 +2555,21 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
             hwv[i].lastSeqQ[0] = 0;
             hwv[i].lastSeqQ[1] = 0;
             hwv[i].lastSeqQ[2] = 0;
+            hwv[i].lastSeqQ[3] = 0;
         }
+        __atomic_store_n(&gq[3].ready, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gq[3].wbActive, false, __ATOMIC_RELEASE);
+        clearSurfDepsStateLocked();
         mmhubDirty = 0;
         if (dropped)
             IOLog("PhxBringup: re-adoption: %u VMID binding(s) dropped\n", dropped);
     }
-    q.gfx = qi == 1;
+    q.gfx = (qi == 1u || qi == 3u);
     q.ringOff = static_cast<uint32_t>(qRingOff);
     q.ringDw = static_cast<uint32_t>(ringDw);
     q.wbOff = static_cast<uint32_t>(wbOff);
     __atomic_store_n(&q.fenceOff, static_cast<uint32_t>(qFenceOff), __ATOMIC_RELAXED);
-    q.wbSlotOff = (qi == 0u) ? kWbOffCompute : kWbOffGfx;
+    q.wbSlotOff = (qi == 0u) ? kWbOffCompute : ((qi == 3u) ? kWbOffGfxHi : kWbOffGfx);
     q.dbByte = dbByte;
     q.wptr = q.doneEnd = wptr;
     const bool gartBoundNow = ensureWbGartBoundLocked();
@@ -2318,8 +2601,9 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
         IOLog("PhxBringup: resume: gfx/compute submissions released\n");
     }
     IOLockUnlock(gpuLock);
+    const char *qName = (qi == 0u) ? "compute" : ((qi == 3u) ? "gfx_hi" : "gfx");
     IOLog("PhxBringup: adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n",
-          qi ? "gfx" : "compute", qRingOff, ringDw, wptr, dbByte);
+          qName, qRingOff, ringDw, wptr, dbByte);
     return kIOReturnSuccess;
 }
 
@@ -2535,13 +2819,20 @@ uint64_t PhxBringup::gpuRetired() const {
         }
         const uint32_t headSnap = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE);
         const uint32_t tailSnap = __atomic_load_n(&queue.tail, __ATOMIC_ACQUIRE);
-        uint64_t doneFence = 0ull;
-        if (queue.vcn && headSnap == tailSnap) {
-            doneFence = __atomic_load_n(&queue.cachedFence, __ATOMIC_ACQUIRE);
-            OSAddAtomic64(1, &gVcnBar0Skips);
-        } else {
-            doneFence = queueFence(queue);
+        if (headSnap == tailSnap) {
+            __atomic_thread_fence(__ATOMIC_ACQ_REL);
+            const uint32_t headAfter = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE);
+            const uint32_t tailAfter = __atomic_load_n(&queue.tail, __ATOMIC_ACQUIRE);
+            const uint32_t genAfter = __atomic_load_n(&queue.gen, __ATOMIC_ACQUIRE);
+            if (headAfter != headSnap || tailAfter != tailSnap || genAfter != genBefore) {
+                fallbackRetired = 0;
+                break;
+            }
+            if (queue.vcn)
+                OSAddAtomic64(1, &gVcnBar0Skips);
+            continue;
         }
+        const uint64_t doneFence = queueFence(queue);
         __atomic_thread_fence(__ATOMIC_ACQ_REL);
         const uint32_t headAfter = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE);
         const uint32_t genAfter = __atomic_load_n(&queue.gen, __ATOMIC_ACQUIRE);
@@ -2564,6 +2855,7 @@ uint64_t PhxBringup::gpuRetired() const {
 bool PhxBringup::scanoutGpuDone(int32_t callerPid, uint64_t fallbackTarget) const {
     if (callerPid <= 0)
         return gpuRetiredGfxCompute() >= fallbackTarget;
+    static constexpr int kNonVcnQueues[3] = { 0, 1, 3 };
     for (uint32_t attempt = 0; attempt < 8u; attempt++) {
         if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
             return false;
@@ -2572,7 +2864,7 @@ bool PhxBringup::scanoutGpuDone(int32_t callerPid, uint64_t fallbackTarget) cons
             return false;
         bool snapshotConflict = false;
         bool stillRunning = false;
-        for (int queueIdx = 0; queueIdx < 2; queueIdx++) {
+        for (int queueIdx : kNonVcnQueues) {
             const GpuQueue &queue = gq[queueIdx];
             const uint32_t genBefore = __atomic_load_n(&queue.gen, __ATOMIC_ACQUIRE);
             if ((genBefore & 1u) != 0u) {
@@ -2624,13 +2916,14 @@ bool PhxBringup::scanoutGpuDone(int32_t callerPid, uint64_t fallbackTarget) cons
 uint64_t PhxBringup::gpuRetiredGfxCompute() const {
     if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
         return __atomic_load_n(&retiredAtSleep, __ATOMIC_ACQUIRE);
+    static constexpr int kNonVcnQueues[3] = { 0, 1, 3 };
     for (uint32_t attempt = 0; attempt < 8u; attempt++) {
         if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
             return __atomic_load_n(&retiredAtSleep, __ATOMIC_ACQUIRE);
         const uint64_t curSeq = __atomic_load_n(&gSeq, __ATOMIC_ACQUIRE);
         uint64_t minRetired = curSeq;
         bool snapshotConflict = false;
-        for (int queueIdx = 0; queueIdx < 2; queueIdx++) {
+        for (int queueIdx : kNonVcnQueues) {
             const GpuQueue &queue = gq[queueIdx];
             const uint32_t genBefore = __atomic_load_n(&queue.gen, __ATOMIC_ACQUIRE);
             if ((genBefore & 1u) != 0u) {
@@ -2680,7 +2973,7 @@ uint64_t PhxBringup::gpuRetiredGfxCompute() const {
     if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
         return __atomic_load_n(&retiredAtSleep, __ATOMIC_ACQUIRE);
     uint64_t fallbackRetired = __atomic_load_n(&gSeq, __ATOMIC_ACQUIRE);
-    for (int queueIdx = 0; queueIdx < 2; queueIdx++) {
+    for (int queueIdx : kNonVcnQueues) {
         const GpuQueue &queue = gq[queueIdx];
         const uint32_t genBefore = __atomic_load_n(&queue.gen, __ATOMIC_ACQUIRE);
         if ((genBefore & 1u) != 0u) {
@@ -2690,6 +2983,19 @@ uint64_t PhxBringup::gpuRetiredGfxCompute() const {
         if (!__atomic_load_n(&queue.ready, __ATOMIC_ACQUIRE)) {
             __atomic_thread_fence(__ATOMIC_ACQ_REL);
             if (__atomic_load_n(&queue.gen, __ATOMIC_ACQUIRE) != genBefore) {
+                fallbackRetired = 0;
+                break;
+            }
+            continue;
+        }
+        const uint32_t headSnap = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE);
+        const uint32_t tailSnap = __atomic_load_n(&queue.tail, __ATOMIC_ACQUIRE);
+        if (headSnap == tailSnap) {
+            __atomic_thread_fence(__ATOMIC_ACQ_REL);
+            const uint32_t headAfter = __atomic_load_n(&queue.head, __ATOMIC_ACQUIRE);
+            const uint32_t tailAfter = __atomic_load_n(&queue.tail, __ATOMIC_ACQUIRE);
+            const uint32_t genAfter = __atomic_load_n(&queue.gen, __ATOMIC_ACQUIRE);
+            if (headAfter != headSnap || tailAfter != tailSnap || genAfter != genBefore) {
                 fallbackRetired = 0;
                 break;
             }
@@ -2868,53 +3174,61 @@ void PhxBringup::countGfxInflight(int32_t wsPid, uint32_t *bgOut, uint32_t *wsOu
         *bgOut = 0u;
     if (wsOut)
         *wsOut = 0u;
-    const GpuQueue &gfxQueue = gq[1];
-    if (!__atomic_load_n(&gfxQueue.ready, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&suspended, __ATOMIC_ACQUIRE) || wsPid <= 0)
+    if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE) || wsPid <= 0)
         return;
-    for (uint32_t attempt = 0; attempt < 8u; attempt++) {
-        if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
-            return;
-        const uint32_t genBefore = __atomic_load_n(&gfxQueue.gen, __ATOMIC_ACQUIRE);
-        if ((genBefore & 1u) != 0u)
+    static constexpr int kGfxQueues[2] = { 1, 3 };
+    uint32_t totalBg = 0u;
+    uint32_t totalWs = 0u;
+    for (int queueIdx : kGfxQueues) {
+        const GpuQueue &gfxQueue = gq[queueIdx];
+        if (!__atomic_load_n(&gfxQueue.ready, __ATOMIC_ACQUIRE))
             continue;
-        if (!__atomic_load_n(&gfxQueue.ready, __ATOMIC_ACQUIRE)) {
-            __atomic_thread_fence(__ATOMIC_ACQ_REL);
-            if (__atomic_load_n(&gfxQueue.gen, __ATOMIC_ACQUIRE) != genBefore)
-                continue;
-            return;
-        }
-        const uint32_t headBefore = __atomic_load_n(&gfxQueue.head, __ATOMIC_ACQUIRE);
-        const uint32_t tailSnap = __atomic_load_n(&gfxQueue.tail, __ATOMIC_ACQUIRE);
-        const uint64_t hwFence = queueFence(gfxQueue);
-        if ((tailSnap - headBefore) > 64u)
-            continue;
-        uint32_t bgCount = 0u;
-        uint32_t wsCount = 0u;
-        for (uint32_t slotCursor = headBefore; slotCursor != tailSnap; slotCursor++) {
-            const uint32_t ringSlot = slotCursor & 63u;
-            const uint64_t slotSeq = __atomic_load_n(&gfxQueue.fseq[ringSlot], __ATOMIC_RELAXED);
-            const int32_t slotPid = __atomic_load_n(&gfxQueue.fpid[ringSlot], __ATOMIC_RELAXED);
-            if (slotSeq > hwFence && slotPid > 0) {
-                if (slotPid == wsPid)
-                    wsCount++;
-                else
-                    bgCount++;
-            }
-        }
-        __atomic_thread_fence(__ATOMIC_ACQ_REL);
-        const uint32_t headAfter = __atomic_load_n(&gfxQueue.head, __ATOMIC_ACQUIRE);
-        const uint32_t genAfter = __atomic_load_n(&gfxQueue.gen, __ATOMIC_ACQUIRE);
-        if (headAfter == headBefore && genAfter == genBefore) {
+        for (uint32_t attempt = 0; attempt < 8u; attempt++) {
             if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
                 return;
-            if (bgOut)
-                *bgOut = bgCount;
-            if (wsOut)
-                *wsOut = wsCount;
-            return;
+            const uint32_t genBefore = __atomic_load_n(&gfxQueue.gen, __ATOMIC_ACQUIRE);
+            if ((genBefore & 1u) != 0u)
+                continue;
+            if (!__atomic_load_n(&gfxQueue.ready, __ATOMIC_ACQUIRE)) {
+                __atomic_thread_fence(__ATOMIC_ACQ_REL);
+                if (__atomic_load_n(&gfxQueue.gen, __ATOMIC_ACQUIRE) != genBefore)
+                    continue;
+                break;
+            }
+            const uint32_t headBefore = __atomic_load_n(&gfxQueue.head, __ATOMIC_ACQUIRE);
+            const uint32_t tailSnap = __atomic_load_n(&gfxQueue.tail, __ATOMIC_ACQUIRE);
+            const uint64_t hwFence = queueFence(gfxQueue);
+            if ((tailSnap - headBefore) > 64u)
+                continue;
+            uint32_t bgCount = 0u;
+            uint32_t wsCount = 0u;
+            for (uint32_t slotCursor = headBefore; slotCursor != tailSnap; slotCursor++) {
+                const uint32_t ringSlot = slotCursor & 63u;
+                const uint64_t slotSeq = __atomic_load_n(&gfxQueue.fseq[ringSlot], __ATOMIC_RELAXED);
+                const int32_t slotPid = __atomic_load_n(&gfxQueue.fpid[ringSlot], __ATOMIC_RELAXED);
+                if (slotSeq > hwFence && slotPid > 0) {
+                    if (slotPid == wsPid)
+                        wsCount++;
+                    else
+                        bgCount++;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQ_REL);
+            const uint32_t headAfter = __atomic_load_n(&gfxQueue.head, __ATOMIC_ACQUIRE);
+            const uint32_t genAfter = __atomic_load_n(&gfxQueue.gen, __ATOMIC_ACQUIRE);
+            if (headAfter == headBefore && genAfter == genBefore) {
+                if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+                    return;
+                totalBg += bgCount;
+                totalWs += wsCount;
+                break;
+            }
         }
     }
+    if (bgOut)
+        *bgOut = totalBg;
+    if (wsOut)
+        *wsOut = totalWs;
 }
 
 uint32_t PhxBringup::countGfxBgInflight(int32_t wsPid) const {
@@ -2932,6 +3246,7 @@ void PhxBringup::gpuBusySplit(int32_t wsPid, bool *wsBusyOut, bool *nonWsBusyOut
         *computeNonWsOut = false;
     if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
         return;
+    static constexpr int kNonVcnQueues[3] = { 0, 1, 3 };
     for (uint32_t attempt = 0; attempt < 4u; attempt++) {
         if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
             return;
@@ -2939,7 +3254,7 @@ void PhxBringup::gpuBusySplit(int32_t wsPid, bool *wsBusyOut, bool *nonWsBusyOut
         bool wsBusy = false;
         bool nonWsBusy = false;
         bool computeNonWsBusy = false;
-        for (int queueIdx = 0; queueIdx < 2; queueIdx++) {
+        for (int queueIdx : kNonVcnQueues) {
             const GpuQueue &queueRef = gq[queueIdx];
             const uint32_t genBefore = __atomic_load_n(&queueRef.gen, __ATOMIC_ACQUIRE);
             if ((genBefore & 1u) != 0u) {
@@ -3000,6 +3315,12 @@ void PhxBringup::gpuBusySplit(int32_t wsPid, bool *wsBusyOut, bool *nonWsBusyOut
 void PhxBringup::noteOtgVblSample() {
     const uint64_t nowAbs = mach_absolute_time();
     __atomic_store_n(&lastScanoutPipe0Abs, nowAbs, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWsLastFlipAbs, nowAbs, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gWsLastSubmitOtgValid, __ATOMIC_ACQUIRE) != 0) {
+        const uint32_t completedFrame = __atomic_load_n(&gWsLastSubmitOtgFrame, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&gWsCompletedOtgFrame, completedFrame, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWsCompletedOtgValid, 1, __ATOMIC_RELEASE);
+    }
     if (!mmioBase || !chip || chip->id != RDNA3_CHIP_STRIX_POINT || __atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
         return;
     const uint32_t otgCtl = rreg(chip->otg0.control);
@@ -3046,7 +3367,7 @@ void PhxBringup::noteOtgVblSample() {
     __atomic_store_n(&gVblPeriodUs, static_cast<int>(smoothUs), __ATOMIC_RELEASE);
 }
 
-bool PhxBringup::timeToNextVblUs(uint64_t *remainingUsOut, uint64_t *periodUsOut) const {
+bool PhxBringup::timeToNextVblUs(uint64_t *remainingUsOut, uint64_t *periodUsOut, uint32_t *otgFrameOut) const {
     int periodCfg = __atomic_load_n(&gVblPeriodUs, __ATOMIC_ACQUIRE);
     uint64_t periodUs = (periodCfg >= 2000 && periodCfg <= 50000) ? static_cast<uint64_t>(periodCfg) : 8333ull;
     if (mmioBase && chip && chip->id == RDNA3_CHIP_STRIX_POINT && !__atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) {
@@ -3055,6 +3376,7 @@ bool PhxBringup::timeToNextVblUs(uint64_t *remainingUsOut, uint64_t *periodUsOut
             const uint32_t vtotVal = (rreg(chip->otg0.v_total) & 0x7FFFu) + 1u;
             const uint32_t vblkStart = rreg(RDNA3_DCN_SEG2 + 0x1b38u) & 0x7FFFu;
             const uint32_t vposVal = rreg(RDNA3_DCN_SEG2 + 0x1b4au) & 0x7FFFu;
+            const uint32_t frameCnt = otgFrameOut ? (rreg(chip->otg0.frame_count) & 0xFFFFFFu) : 0u;
             if (vtotVal >= 200u && vtotVal <= 8192u && vblkStart < vtotVal && vposVal < vtotVal) {
                 const uint32_t cachedVtot = __atomic_load_n(&otgLastVtot, __ATOMIC_RELAXED);
                 if (cachedVtot != 0u && cachedVtot != vtotVal)
@@ -3067,10 +3389,14 @@ bool PhxBringup::timeToNextVblUs(uint64_t *remainingUsOut, uint64_t *periodUsOut
                     *remainingUsOut = remainUs;
                 if (periodUsOut)
                     *periodUsOut = periodUs;
+                if (otgFrameOut)
+                    *otgFrameOut = frameCnt;
                 return true;
             }
         }
     }
+    if (otgFrameOut)
+        return false;
     const uint64_t lastFlipAbs = __atomic_load_n(&lastScanoutPipe0Abs, __ATOMIC_ACQUIRE);
     if (lastFlipAbs == 0ull)
         return false;
@@ -3090,17 +3416,126 @@ bool PhxBringup::timeToNextVblUs(uint64_t *remainingUsOut, uint64_t *periodUsOut
     return true;
 }
 
-void PhxBringup::throttleBgGfxSubmit() const {
+bool PhxBringup::throttleBgGfxSubmit(uint32_t submitDw) const {
     const int capVal = __atomic_load_n(&gBgInflightCap, __ATOMIC_ACQUIRE);
     const int vblGateCfg = __atomic_load_n(&gVblGateUs, __ATOMIC_ACQUIRE);
     if (capVal <= 0 && vblGateCfg <= 0)
-        return;
+        return false;
     if (!__atomic_load_n(&gBoostActive, __ATOMIC_ACQUIRE))
-        return;
+        return false;
     const int32_t wsPid = __atomic_load_n(&gWsPid, __ATOMIC_ACQUIRE);
     const int32_t callerPid = proc_selfpid();
     if (wsPid <= 0 || callerPid <= 0 || callerPid == wsPid)
-        return;
+        return false;
+    if (__atomic_load_n(&gBgPaceV2, __ATOMIC_ACQUIRE) != 0 && bgPaceLock != nullptr) {
+        auto absToUs = [](uint64_t tAbs) -> uint64_t {
+            uint64_t ns = 0ull;
+            absolutetime_to_nanoseconds(tAbs, &ns);
+            return ns / 1000ull;
+        };
+        const uint64_t waitStartAbs = mach_absolute_time();
+        const uint64_t waitStartUs = absToUs(waitStartAbs);
+        bool countedThrottle = false;
+        bool gatedByVblOrWs = false;
+        for (;;) {
+            if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE) ||
+                !__atomic_load_n(&gBoostActive, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gBgPaceV2, __ATOMIC_ACQUIRE) == 0) {
+                break;
+            }
+            uint32_t bgInf = 0u;
+            uint32_t wsInf = 0u;
+            countGfxInflight(wsPid, &bgInf, &wsInf);
+            uint64_t remainUs = 0ull;
+            uint64_t periodUs = 8333ull;
+            uint32_t curFrame = 0u;
+            const bool vblOk = timeToNextVblUs(&remainUs, &periodUs, &curFrame);
+            const uint64_t nowAbs = mach_absolute_time();
+            PhxBgPaceInput in{};
+            in.nowUs = absToUs(nowAbs);
+            in.waitStartUs = waitStartUs;
+            in.submitDw = submitDw;
+            in.bgInflight = bgInf;
+            in.wsInflight = wsInf;
+            in.curOtgFrame = curFrame;
+            in.wsCompletedOtgFrame = __atomic_load_n(&gWsCompletedOtgFrame, __ATOMIC_ACQUIRE);
+            in.wsCompletedValid = (__atomic_load_n(&gWsCompletedOtgValid, __ATOMIC_ACQUIRE) != 0);
+            const uint64_t lastFlipAbs = __atomic_load_n(&gWsLastFlipAbs, __ATOMIC_ACQUIRE);
+            in.wsLastFlipUs = (lastFlipAbs != 0ull) ? absToUs(lastFlipAbs) : 0ull;
+            in.remainToVblUs = remainUs;
+            in.periodUs = periodUs;
+            in.vblValid = vblOk;
+            in.wsSmallPhaseEmaUs = __atomic_load_n(&gWsSmallPhaseEmaUs, __ATOMIC_RELAXED);
+            in.wsBigPhaseEmaUs = __atomic_load_n(&gWsBigPhaseEmaUs, __ATOMIC_RELAXED);
+            in.uiTier = __atomic_load_n(&gDvfsUiTier, __ATOMIC_ACQUIRE);
+            in.tier3Active = (__atomic_load_n(&gDvfsTier3Active, __ATOMIC_ACQUIRE) != 0);
+            in.fastGameBypass = (__atomic_load_n(&gBgPaceFastGameBypass, __ATOMIC_ACQUIRE) != 0);
+            in.vcnUp = (__atomic_load_n(&gVcnUp, __ATOMIC_ACQUIRE) != 0);
+            const int curCap = __atomic_load_n(&gBgInflightCap, __ATOMIC_ACQUIRE);
+            in.bgInflightCap = (curCap > 0) ? static_cast<uint32_t>(curCap) : 0u;
+            const int hardCfg = __atomic_load_n(&gBgHardMs, __ATOMIC_ACQUIRE);
+            in.hardMsCfg = (hardCfg >= 1 && hardCfg <= 50) ? static_cast<uint32_t>(hardCfg) : 12u;
+
+            IOLockLock(bgPaceLock);
+            in.bgAdmitting = __atomic_load_n(&gBgAdmitting, __ATOMIC_ACQUIRE);
+            const PhxBgPaceDecision dec = phxBgPaceEvaluate(gBgPaceState, in, kBgPaceCfg);
+            if (dec.allow) {
+                phxBgPaceCommitAdmit(gBgPaceState, in, dec, kBgPaceCfg);
+                const bool reserve = (dec.reason != PHX_BGP_ALLOW_BYPASS_GAME);
+                if (reserve)
+                    __atomic_fetch_add(&gBgAdmitting, 1u, __ATOMIC_ACQ_REL);
+                IOLockUnlock(bgPaceLock);
+                if (dec.reason == PHX_BGP_ALLOW_BYPASS_GAME)
+                    OSAddAtomic64(1, &gBgPaceGameByp);
+                else if (dec.reason == PHX_BGP_ALLOW_DEFUSE)
+                    OSAddAtomic64(1, &gBgPaceDefuse);
+                else if (dec.reason == PHX_BGP_ALLOW_SAFE_POSTFLIP)
+                    OSAddAtomic64(1, &gBgPacePostFlip);
+                else if (dec.reason == PHX_BGP_ALLOW_SAFE_PREWS)
+                    OSAddAtomic64(1, &gBgPacePreWs);
+                else if (dec.reason == PHX_BGP_ALLOW_OVERSIZE_SLOT)
+                    OSAddAtomic64(1, &gBgPaceOversize);
+                else if (dec.reason == PHX_BGP_ALLOW_SOFT_ESCAPE)
+                    OSAddAtomic64(1, &gBgPaceSoftEsc);
+                else if (dec.reason == PHX_BGP_ALLOW_HARD_ESCAPE)
+                    OSAddAtomic64(1, &gBgPaceHardEsc);
+                if (countedThrottle) {
+                    const SInt64 waitedUs = static_cast<SInt64>(in.nowUs >= waitStartUs ? (in.nowUs - waitStartUs) : 0ull);
+                    OSAddAtomic64(waitedUs, &gBgWaitUs);
+                    if (gatedByVblOrWs)
+                        OSAddAtomic64(waitedUs, &gVblGatedUs);
+                }
+                return reserve;
+            }
+            IOLockUnlock(bgPaceLock);
+            if (!countedThrottle) {
+                countedThrottle = true;
+                OSAddAtomic64(1, &gBgThrottled);
+                OSAddAtomic64(1, &gBgPaceV2Hits);
+                if (dec.countAsVblOrWsGate) {
+                    gatedByVblOrWs = true;
+                    OSAddAtomic64(1, &gVblGatedN);
+                }
+                if (dec.countAsWsInflightGate)
+                    OSAddAtomic64(1, &gVblWsGatedN);
+            } else if (dec.countAsVblOrWsGate) {
+                gatedByVblOrWs = true;
+            }
+            uint64_t stepDeadline = 0;
+            clock_interval_to_deadline(200u, kMicrosecondScale, &stepDeadline);
+            uint32_t waitToken = 0;
+            assert_wait_deadline(reinterpret_cast<event_t>(&waitToken), THREAD_UNINT, stepDeadline);
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+        if (countedThrottle) {
+            const uint64_t endUs = absToUs(mach_absolute_time());
+            const SInt64 waitedUs = static_cast<SInt64>(endUs >= waitStartUs ? (endUs - waitStartUs) : 0ull);
+            OSAddAtomic64(waitedUs, &gBgWaitUs);
+            if (gatedByVblOrWs)
+                OSAddAtomic64(waitedUs, &gVblGatedUs);
+        }
+        return false;
+    }
     auto shouldGate = [&](bool *hitVblOrWs, bool *hitWsInflight) -> bool {
         const int curCap = __atomic_load_n(&gBgInflightCap, __ATOMIC_ACQUIRE);
         const int curVblGate = __atomic_load_n(&gVblGateUs, __ATOMIC_ACQUIRE);
@@ -3137,7 +3572,7 @@ void PhxBringup::throttleBgGfxSubmit() const {
     bool gatedByVblOrWs = false;
     bool gatedByWs = false;
     if (!shouldGate(&gatedByVblOrWs, &gatedByWs))
-        return;
+        return false;
     OSAddAtomic64(1, &gBgThrottled);
     if (gatedByVblOrWs)
         OSAddAtomic64(1, &gVblGatedN);
@@ -3174,6 +3609,7 @@ void PhxBringup::throttleBgGfxSubmit() const {
     OSAddAtomic64(waitedUs, &gBgWaitUs);
     if (gatedByVblOrWs)
         OSAddAtomic64(waitedUs, &gVblGatedUs);
+    return false;
 }
 
 // build 67: room on the queue (ring space and a history slot) and a hardware VMID for the context; returns with gpuLock
@@ -3235,6 +3671,276 @@ IOReturn PhxBringup::gpuAcquire(GpuQueue &queueRef, uint32_t handle, uint32_t ne
     }
 }
 
+void PhxBringup::clearSurfDepsStateLocked() {
+    bzero(gSurfWriteSeq, sizeof(gSurfWriteSeq));
+    gSurfOverflowSeqQ0 = 0;
+    gSurfOverflowSeqQ1 = 0;
+    if (surfDepLock) {
+        IOLockLock(surfDepLock);
+        bzero(gPendingDeps, sizeof(gPendingDeps));
+        IOLockUnlock(surfDepLock);
+    }
+}
+
+IOReturn PhxBringup::recordPendingSurfDeps(int32_t callerPid, uint64_t kernelTid, const phxn_submit_surf_deps_in *inReq) {
+    if (!inReq || !surfDepLock)
+        return kIOReturnNotReady;
+    if (inReq->abi_version != PHXN_SURF_DEPS_ABI_VER ||
+        inReq->read_count > PHXN_SURF_DEPS_MAX_READ ||
+        inReq->write_count > PHXN_SURF_DEPS_MAX_WRITE)
+        return kIOReturnBadArgument;
+    const uint32_t knownMask = PHXN_SURF_DEP_F_READ_OVERFLOW | PHXN_SURF_DEP_F_WRITE_OVERFLOW | PHXN_SURF_DEP_F_CLEAR_ONLY;
+    if ((inReq->flags & ~knownMask) != 0u)
+        return kIOReturnBadArgument;
+    OSAddAtomic64(1, &gSurfDepCalls);
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    IOLockLock(surfDepLock);
+    if ((inReq->flags & PHXN_SURF_DEP_F_CLEAR_ONLY) != 0u) {
+        for (uint32_t idx = 0; idx < kPendingDepSlots; idx++) {
+            PendingSurfDeps &slot = gPendingDeps[idx];
+            if (slot.valid && slot.pid == callerPid &&
+                (slot.kernelTid == kernelTid || (inReq->thread_tag != 0 && slot.userTag == inReq->thread_tag))) {
+                slot.valid = false;
+            }
+        }
+        IOLockUnlock(surfDepLock);
+        return kIOReturnSuccess;
+    }
+    uint32_t targetIdx = kPendingDepSlots;
+    uint32_t oldestIdx = 0u;
+    uint64_t oldestStamp = ~0ull;
+    for (uint32_t idx = 0; idx < kPendingDepSlots; idx++) {
+        PendingSurfDeps &slot = gPendingDeps[idx];
+        if (slot.valid && nowNs > slot.stampNs && (nowNs - slot.stampNs) > kPendingDepExpireNs) {
+            slot.valid = false;
+            OSAddAtomic64(1, &gSurfDepStale);
+        }
+        if (slot.valid && slot.pid == callerPid && slot.kernelTid == kernelTid) {
+            targetIdx = idx;
+            break;
+        }
+        if (!slot.valid && targetIdx == kPendingDepSlots) {
+            targetIdx = idx;
+        }
+        if (slot.stampNs < oldestStamp) {
+            oldestStamp = slot.stampNs;
+            oldestIdx = idx;
+        }
+    }
+    if (targetIdx == kPendingDepSlots)
+        targetIdx = oldestIdx;
+    PendingSurfDeps &dst = gPendingDeps[targetIdx];
+    dst.valid = true;
+    dst.pid = callerPid;
+    dst.flags = inReq->flags;
+    dst.kernelTid = kernelTid;
+    dst.userTag = inReq->thread_tag;
+    dst.stampNs = nowNs;
+    dst.readCount = inReq->read_count;
+    dst.writeCount = inReq->write_count;
+    if (dst.readCount > 0u)
+        bcopy(inReq->read_sids, dst.readSids, dst.readCount * sizeof(uint32_t));
+    if (dst.writeCount > 0u)
+        bcopy(inReq->write_sids, dst.writeSids, dst.writeCount * sizeof(uint32_t));
+    IOLockUnlock(surfDepLock);
+    return kIOReturnSuccess;
+}
+
+bool PhxBringup::takePendingSurfDeps(int32_t callerPid, uint64_t kernelTid, PendingSurfDeps *outDeps) {
+    if (!outDeps)
+        return false;
+    outDeps->valid = false;
+    if (!surfDepLock)
+        return false;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    bool found = false;
+    IOLockLock(surfDepLock);
+    for (uint32_t idx = 0; idx < kPendingDepSlots; idx++) {
+        PendingSurfDeps &slot = gPendingDeps[idx];
+        if (!slot.valid)
+            continue;
+        if (nowNs > slot.stampNs && (nowNs - slot.stampNs) > kPendingDepExpireNs) {
+            slot.valid = false;
+            OSAddAtomic64(1, &gSurfDepStale);
+            continue;
+        }
+        if (slot.pid == callerPid && (slot.kernelTid == kernelTid || (slot.userTag != 0 && slot.userTag == kernelTid))) {
+            *outDeps = slot;
+            slot.valid = false;
+            found = true;
+            break;
+        }
+    }
+    IOLockUnlock(surfDepLock);
+    return found;
+}
+
+void PhxBringup::recordSurfWriteLocked(uint32_t sid, uint32_t queueIdx, uint64_t seq) {
+    if (sid == 0u || seq == 0ull)
+        return;
+    const uint32_t setBase = (((sid * 2654435761u) >> 25) & 127u) * 4u;
+    uint32_t victimIdx = setBase;
+    uint64_t oldestSeq = ~0ull;
+    for (uint32_t way = 0; way < 4u; way++) {
+        SurfWriteEntry &ent = gSurfWriteSeq[setBase + way];
+        if (ent.sid == sid) {
+            ent.queueIdx = queueIdx;
+            ent.writeSeq = seq;
+            return;
+        }
+        if (ent.sid == 0u) {
+            ent.sid = sid;
+            ent.queueIdx = queueIdx;
+            ent.writeSeq = seq;
+            return;
+        }
+        if (ent.writeSeq < oldestSeq) {
+            oldestSeq = ent.writeSeq;
+            victimIdx = setBase + way;
+        }
+    }
+    gSurfWriteSeq[victimIdx].sid = sid;
+    gSurfWriteSeq[victimIdx].queueIdx = queueIdx;
+    gSurfWriteSeq[victimIdx].writeSeq = seq;
+}
+
+void PhxBringup::lookupSurfWriteLocked(uint32_t sid, uint64_t *depQ0, uint64_t *depQ1, bool *hitOut) const {
+    if (sid == 0u)
+        return;
+    const uint32_t setBase = (((sid * 2654435761u) >> 25) & 127u) * 4u;
+    for (uint32_t way = 0; way < 4u; way++) {
+        const SurfWriteEntry &ent = gSurfWriteSeq[setBase + way];
+        if (ent.sid == sid) {
+            if (hitOut)
+                *hitOut = true;
+            if (ent.queueIdx == 1u && depQ1 && ent.writeSeq > *depQ1)
+                *depQ1 = ent.writeSeq;
+            else if (ent.queueIdx == 0u && depQ0 && ent.writeSeq > *depQ0)
+                *depQ0 = ent.writeSeq;
+            return;
+        }
+    }
+}
+
+bool PhxBringup::queueHasRoomLocked(GpuQueue &queueRef, uint32_t need) {
+    if (!queueRef.ready || queueRef.wedged)
+        return false;
+    const uint64_t doneFence = queueFence(queueRef);
+    while (queueRef.head != queueRef.tail && queueRef.fseq[queueRef.head & 63u] <= doneFence) {
+        queueRef.doneEnd = queueRef.fend[queueRef.head & 63u];
+        __atomic_store_n(&queueRef.head, queueRef.head + 1u, __ATOMIC_RELEASE);
+    }
+    return queueRef.tail - queueRef.head < 63u && queueRef.wptr + need - queueRef.doneEnd <= queueRef.ringDw - 16u;
+}
+
+bool PhxBringup::waitQueueSeqBounded(const GpuQueue &queueRef, uint64_t targetSeq, uint32_t maxMs) const {
+    if (targetSeq == 0ull)
+        return true;
+    for (uint32_t spinIdx = 0u; spinIdx < 20u; spinIdx++) {
+        if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+            return false;
+        if (!__atomic_load_n(&queueRef.ready, __ATOMIC_ACQUIRE))
+            return true;
+        if (phxHiqSeqDone(queueFence(queueRef), targetSeq))
+            return true;
+        IODelay(50);
+    }
+    for (uint32_t waitMs = 0u; waitMs < maxMs; waitMs++) {
+        if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+            return false;
+        if (!__atomic_load_n(&queueRef.ready, __ATOMIC_ACQUIRE))
+            return true;
+        if (phxHiqSeqDone(queueFence(queueRef), targetSeq))
+            return true;
+        IOSleep(1);
+    }
+    return !__atomic_load_n(&queueRef.ready, __ATOMIC_ACQUIRE) || phxHiqSeqDone(queueFence(queueRef), targetSeq);
+}
+
+int PhxBringup::gfxHiqStatusDump(struct sysctl_req *req) const {
+    char outBuf[512];
+    const int hiqMode = __atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE);
+    const int q3Ready = __atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE) ? 1 : 0;
+    const int q3Wb = __atomic_load_n(&gq[3].wbActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+    const int q1Wb = __atomic_load_n(&gq[1].wbActive, __ATOMIC_ACQUIRE) ? 1 : 0;
+    const uint64_t q1Fence = __atomic_load_n(&gq[1].ready, __ATOMIC_ACQUIRE) ? queueFence(gq[1]) : 0ull;
+    const uint64_t q3Fence = q3Ready ? queueFence(gq[3]) : 0ull;
+    const int32_t wsPid = __atomic_load_n(&gWsPid, __ATOMIC_ACQUIRE);
+    int outLen = snprintf(
+        outBuf, sizeof(outBuf),
+        "build=%u hiq=%d q3_ready=%d q3_wb=%d q1_wb=%d ws_pid=%d q1_fence=%llu q3_fence=%llu jobs=%lld wait_pkts=%lld q3_dep_done=%lld q3_dep_fb_q1=%lld q3_self_fb_q1=%lld q3_wait_q0_pkts=%lld q3_wait_q1_pkts=%lld waits=%lld skips=%lld hits=%lld writes=%lld calls=%lld overflows=%lld stale=%lld fallbacks=%lld",
+        PHX_KEXT_BUILD, hiqMode, q3Ready, q3Wb, q1Wb, wsPid,
+        static_cast<unsigned long long>(q1Fence), static_cast<unsigned long long>(q3Fence),
+        static_cast<long long>(__atomic_load_n(&gHiqJobs, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gHiqWaitPkts, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gHiqDepDone, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gHiqDepFbQ1, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gHiqSelfFbQ1, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gHiqWaitQ0Pkts, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gHiqWaitQ1Pkts, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gSurfDepWaits, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gSurfDepSkips, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gSurfDepHits, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gSurfDepWrites, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gSurfDepCalls, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gSurfDepOverflows, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gSurfDepStale, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gHiqFallbacks, __ATOMIC_RELAXED)));
+    if (outLen < 0)
+        outLen = 0;
+    if (outLen >= static_cast<int>(sizeof(outBuf)))
+        outLen = static_cast<int>(sizeof(outBuf)) - 1;
+    return SYSCTL_OUT(req, outBuf, static_cast<size_t>(outLen) + 1u);
+}
+
+void PhxBringup::resetBgPaceState() {
+    if (!bgPaceLock)
+        return;
+    IOLockLock(bgPaceLock);
+    phxBgPaceStateInit(&gBgPaceState, kBgPaceCfg);
+    IOLockUnlock(bgPaceLock);
+}
+
+int PhxBringup::bgPaceStatusDump(struct sysctl_req *req) const {
+    PhxBgPaceState snap{};
+    if (bgPaceLock) {
+        IOLockLock(bgPaceLock);
+        snap = gBgPaceState;
+        IOLockUnlock(bgPaceLock);
+    }
+    char outBuf[512];
+    int outLen = snprintf(
+        outBuf, sizeof(outBuf),
+        "build=%u on=%d admitting=%u ws_done_frame=%u ws_done_valid=%d ws_small_ema=%u ws_big_ema=%u dw_tokens=%d heavy_vbl=%u pre_ws_cb=%u pre_ws_dw=%u fast_game=%d v2_hits=%lld postflip=%lld prews=%lld oversize=%lld soft_esc=%lld hard_esc=%lld defuse=%lld game_byp=%lld",
+        PHX_KEXT_BUILD,
+        __atomic_load_n(&gBgPaceV2, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gBgAdmitting, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWsCompletedOtgFrame, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWsCompletedOtgValid, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gWsSmallPhaseEmaUs, __ATOMIC_RELAXED),
+        __atomic_load_n(&gWsBigPhaseEmaUs, __ATOMIC_RELAXED),
+        snap.dwTokens,
+        snap.heavyCbThisVbl,
+        snap.preWsCb,
+        snap.preWsDw,
+        __atomic_load_n(&gBgPaceFastGameBypass, __ATOMIC_ACQUIRE),
+        static_cast<long long>(__atomic_load_n(&gBgPaceV2Hits, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gBgPacePostFlip, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gBgPacePreWs, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gBgPaceOversize, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gBgPaceSoftEsc, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gBgPaceHardEsc, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gBgPaceDefuse, __ATOMIC_RELAXED)),
+        static_cast<long long>(__atomic_load_n(&gBgPaceGameByp, __ATOMIC_RELAXED)));
+    if (outLen < 0)
+        outLen = 0;
+    if (outLen >= static_cast<int>(sizeof(outBuf)))
+        outLen = static_cast<int>(sizeof(outBuf)) - 1;
+    return SYSCTL_OUT(req, outBuf, static_cast<size_t>(outLen) + 1u);
+}
+
 IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seqOut) {
     if (suspended && gpuLock) {
         IOLockLock(gpuLock);
@@ -3242,23 +3948,204 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
             IOLockSleep(gpuLock, &resumeEvent, THREAD_UNINT);
         IOLockUnlock(gpuLock);
     }
-    // graphics IBs go to the gfx queue and compute IBs to the compute queue; with one of them missing, the other runs both
-    GpuQueue *qp = gfx ? (gq[1].ready ? &gq[1] : &gq[0]) : (gq[0].ready ? &gq[0] : &gq[1]);
-    if (!qp->ready || !vmCtx(handle))
+    const int32_t callerPid = proc_selfpid();
+    const uint64_t callerTid = thread_tid(current_thread());
+    const int32_t wsPidAtEntry = __atomic_load_n(&gWsPid, __ATOMIC_ACQUIRE);
+    const int hiqMode = __atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE);
+    const bool wantHiq = gfx && hiqMode != 0 && wsPidAtEntry > 0 && callerPid == wsPidAtEntry;
+    const bool q3ReadyNow = __atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE);
+    int targetQi = 0;
+    if (wantHiq) {
+        if (q3ReadyNow) {
+            targetQi = 3;
+        } else {
+            OSAddAtomic64(1, &gHiqFallbacks);
+            OSAddAtomic64(1, &gHiqDepFbQ1);
+            targetQi = gq[1].ready ? 1 : 0;
+        }
+    } else {
+        targetQi = gfx ? (gq[1].ready ? 1 : 0) : (gq[0].ready ? 0 : 1);
+    }
+    if (!__atomic_load_n(&gq[targetQi].ready, __ATOMIC_ACQUIRE) || !vmCtx(handle))
         return kIOReturnNotReady;
-    GpuQueue &q = *qp;
-    const int qi = static_cast<int>(qp - gq);
-    const uint32_t need = n * 4 + 8;
-    if (need + 16 > q.ringDw)
+    const uint32_t needBase = n * 4u + 8u;
+    const uint32_t needQ3 = needBase + 15u;
+    if ((targetQi == 3 ? needQ3 : needBase) + 16u > gq[targetQi].ringDw)
         return kIOReturnBadArgument;
+    if (targetQi == 3 && gq[1].ready && needBase + 16u > gq[1].ringDw)
+        return kIOReturnBadArgument;
+    PendingSurfDeps pendingDeps{};
+    (void)takePendingSurfDeps(callerPid, callerTid, &pendingDeps);
     vcnWatch();
-    if (qi == 1)
-        throttleBgGfxSubmit();
+    struct BgAdmitGuard {
+        bool active{false};
+        void release() {
+            if (active) {
+                __atomic_fetch_sub(&gBgAdmitting, 1u, __ATOMIC_ACQ_REL);
+                active = false;
+            }
+        }
+        ~BgAdmitGuard() { release(); }
+    } bgAdmitGuard;
+    uint32_t totalSubmitDw = 0u;
+    for (uint32_t idx = 0u; idx < n; idx++)
+        totalSubmitDw += ibDw[idx];
+    if (targetQi == 1)
+        bgAdmitGuard.active = throttleBgGfxSubmit(totalSubmitDw);
     uint32_t vmid = 0;
-    const IOReturn ar = gpuAcquire(q, handle, need, &vmid);   // gpuLock held from here on success
-    if (ar != kIOReturnSuccess)
-        return ar;
+    PhxHiqRouteDecision routeDec{};
+    bool allowQ0CpuWait = true;
+    bool drainedSelfQ3 = false;
+    bool countedSurfStats = false;
+    int qi = targetQi;
+    for (uint32_t acquirePass = 0u; acquirePass < 4u; acquirePass++) {
+        const uint32_t acquireNeed = (targetQi == 3) ? needQ3 : needBase;
+        const IOReturn ar = gpuAcquire(gq[targetQi], handle, acquireNeed, &vmid);   // gpuLock held from here on success
+        if (ar != kIOReturnSuccess)
+            return ar;
+        if (targetQi == 1) {
+            const bool q3Ready = __atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE);
+            const uint64_t selfQ3Seq = hwv[vmid - kFirstUserVmid].lastSeqQ[3];
+            const uint64_t q3Done = q3Ready ? queueFence(gq[3]) : ~0ull;
+            if (!drainedSelfQ3 && phxHiqNeedsSelfQ3Drain(true, q3Ready, q3Done, selfQ3Seq)) {
+                IOLockUnlock(gpuLock);
+                (void)waitQueueSeqBounded(gq[3], selfQ3Seq, 50u);
+                drainedSelfQ3 = true;
+                continue;
+            }
+            qi = 1;
+            routeDec = {};
+            break;
+        }
+        if (targetQi == 3) {
+            const int curHiqMode = __atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE);
+            const bool q3Ready = __atomic_load_n(&gq[3].ready, __ATOMIC_ACQUIRE);
+            const bool q1Ready = __atomic_load_n(&gq[1].ready, __ATOMIC_ACQUIRE);
+            const bool q0Ready = __atomic_load_n(&gq[0].ready, __ATOMIC_ACQUIRE);
+            const uint64_t q1Done = q1Ready ? queueFence(gq[1]) : ~0ull;
+            const uint64_t q0Done = q0Ready ? queueFence(gq[0]) : ~0ull;
+            const uint64_t q3Done = q3Ready ? queueFence(gq[3]) : ~0ull;
+            const uint64_t selfQ1Seq = hwv[vmid - kFirstUserVmid].lastSeqQ[1];
+            const uint64_t selfQ3Seq = hwv[vmid - kFirstUserVmid].lastSeqQ[3];
+            const uint64_t selfQ0Seq = hwv[vmid - kFirstUserVmid].lastSeqQ[0];
+            uint64_t crossDepQ1 = 0ull;
+            uint64_t crossDepQ0 = 0ull;
+            if (curHiqMode == 2) {
+                if (q1Ready && gq[1].lastSubmittedSeq > crossDepQ1)
+                    crossDepQ1 = gq[1].lastSubmittedSeq;
+            } else if (pendingDeps.valid) {
+                if ((pendingDeps.flags & PHXN_SURF_DEP_F_READ_OVERFLOW) != 0u) {
+                    if (!countedSurfStats)
+                        OSAddAtomic64(1, &gSurfDepOverflows);
+                    if (q1Ready && gq[1].lastSubmittedSeq > crossDepQ1)
+                        crossDepQ1 = gq[1].lastSubmittedSeq;
+                    if (q0Ready && gq[0].lastSubmittedSeq > crossDepQ0)
+                        crossDepQ0 = gq[0].lastSubmittedSeq;
+                } else {
+                    for (uint32_t rIdx = 0u; rIdx < pendingDeps.readCount; rIdx++) {
+                        bool hit = false;
+                        lookupSurfWriteLocked(pendingDeps.readSids[rIdx], &crossDepQ0, &crossDepQ1, &hit);
+                        if (hit && !countedSurfStats)
+                            OSAddAtomic64(1, &gSurfDepHits);
+                    }
+                    if (pendingDeps.readCount > 0u) {
+                        if (gSurfOverflowSeqQ1 > crossDepQ1)
+                            crossDepQ1 = gSurfOverflowSeqQ1;
+                        if (gSurfOverflowSeqQ0 > crossDepQ0)
+                            crossDepQ0 = gSurfOverflowSeqQ0;
+                    }
+                }
+            }
+            countedSurfStats = true;
+            PhxHiqRouteInput routeIn{};
+            routeIn.wantHiq = (curHiqMode != 0);
+            routeIn.hiqMode = curHiqMode;
+            routeIn.q3Ready = q3Ready;
+            routeIn.q1Ready = q1Ready;
+            routeIn.q0Ready = q0Ready;
+            routeIn.q1Done = q1Done;
+            routeIn.q0Done = q0Done;
+            routeIn.selfQ1Seq = selfQ1Seq;
+            routeIn.selfQ3Seq = selfQ3Seq;
+            routeIn.selfQ0Seq = selfQ0Seq;
+            routeIn.crossDepQ1 = crossDepQ1;
+            routeIn.crossDepQ0 = crossDepQ0;
+            routeIn.allowQ0CpuWait = allowQ0CpuWait;
+            routeDec = phxHiqDecideRoute(routeIn);
+            if (routeDec.needQ0WrapCpuWait) {
+                OSAddAtomic64(1, &gHiqFallbacks);
+                IOLockUnlock(gpuLock);
+                (void)waitQueueSeqBounded(gq[0], routeDec.depSeqQ0, 50u);
+                allowQ0CpuWait = false;
+                continue;
+            }
+            if (routeDec.target == PHX_HIQ_ROUTE_Q1) {
+                if (routeDec.reason == PHX_HIQ_REASON_FB_Q1_SELF)
+                    OSAddAtomic64(1, &gHiqSelfFbQ1);
+                else if (routeDec.reason == PHX_HIQ_REASON_FB_Q1_CROSS_DEP ||
+                         routeDec.reason == PHX_HIQ_REASON_Q3_NOT_READY)
+                    OSAddAtomic64(1, &gHiqDepFbQ1);
+                if (routeDec.reason != PHX_HIQ_REASON_NOT_ELIGIBLE)
+                    OSAddAtomic64(1, &gHiqFallbacks);
+                if (!q1Ready) {
+                    IOLockUnlock(gpuLock);
+                    return kIOReturnNotReady;
+                }
+                if (!drainedSelfQ3 && phxHiqNeedsSelfQ3Drain(true, q3Ready, q3Done, selfQ3Seq)) {
+                    IOLockUnlock(gpuLock);
+                    (void)waitQueueSeqBounded(gq[3], selfQ3Seq, 50u);
+                    drainedSelfQ3 = true;
+                    targetQi = 1;
+                    continue;
+                }
+                if (queueHasRoomLocked(gq[1], needBase)) {
+                    qi = 1;
+                    routeDec = {};
+                    break;
+                }
+                IOLockUnlock(gpuLock);
+                targetQi = 1;
+                continue;
+            }
+            if (routeDec.reason == PHX_HIQ_REASON_Q3_DEP_DONE) {
+                OSAddAtomic64(1, &gHiqDepDone);
+                OSAddAtomic64(1, &gSurfDepSkips);
+            } else if (routeDec.reason == PHX_HIQ_REASON_Q3_WAIT_Q0) {
+                OSAddAtomic64(1, &gSurfDepWaits);
+            }
+            qi = 3;
+            break;
+        }
+        qi = targetQi;
+        break;
+    }
+    GpuQueue &q = gq[qi];
     uint32_t k = 0;
+    if (qi == 3) {
+        if (routeDec.needWaitQ0) {
+            const bool q0UseWb = __atomic_load_n(&gq[0].wbActive, __ATOMIC_ACQUIRE) && wbGartVa != 0ull;
+            const uint64_t q0FenceMc = q0UseWb ? (wbGartVa + gq[0].wbSlotOff) : (fbMcBase + gq[0].fenceOff);
+            ringPut(q, k++, 0xC0053C00u);                           // PKT3_WAIT_REG_MEM (0x3C), 7 dwords
+            ringPut(q, k++, 0x00000015u);                           // MEM_SPACE=1, FUNCTION=5 (GE), ENGINE=ME
+            ringPut(q, k++, static_cast<uint32_t>(q0FenceMc));
+            ringPut(q, k++, static_cast<uint32_t>(q0FenceMc >> 32));
+            ringPut(q, k++, static_cast<uint32_t>(routeDec.depSeqQ0));
+            ringPut(q, k++, 0xFFFFFFFFu);
+            ringPut(q, k++, 0x0000000Au);
+            OSAddAtomic64(1, &gHiqWaitQ0Pkts);
+            OSAddAtomic64(1, &gHiqWaitPkts);
+        }
+        if (routeDec.needAcquireMem) {
+            ringPut(q, k++, 0xC0065800u);                           // PKT3_ACQUIRE_MEM (0x58), 8 dwords
+            ringPut(q, k++, 0x00000000u);                           // CP_COHER_CNTL = 0 on GFX11
+            ringPut(q, k++, 0xFFFFFFFFu);                           // CP_COHER_SIZE
+            ringPut(q, k++, 0x000000FFu);                           // CP_COHER_SIZE_HI
+            ringPut(q, k++, 0x00000000u);                           // CP_COHER_BASE
+            ringPut(q, k++, 0x00000000u);                           // CP_COHER_BASE_HI
+            ringPut(q, k++, 0x0000000Au);                           // POLL_INTERVAL
+            ringPut(q, k++, 0x00000540u);                           // GCR_CNTL: GL2_INV | GL1_INV | GL0_INV | GLK_INV
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         ringPut(q, k++, 0xC0023F00);                               // INDIRECT_BUFFER
         // the CP wants the canonical (sign-extended) address: an upper-half IB (bit 47, where RADV puts them) with a
@@ -3271,6 +4158,20 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     }
     const uint64_t seq = gSeq + 1;
     hwv[vmid - kFirstUserVmid].lastSeqQ[qi] = seq;
+    q.lastSubmittedSeq = seq;
+    if ((qi == 0 || qi == 1) && pendingDeps.valid) {
+        for (uint32_t wIdx = 0u; wIdx < pendingDeps.writeCount; wIdx++) {
+            recordSurfWriteLocked(pendingDeps.writeSids[wIdx], static_cast<uint32_t>(qi), seq);
+            OSAddAtomic64(1, &gSurfDepWrites);
+        }
+        if ((pendingDeps.flags & PHXN_SURF_DEP_F_WRITE_OVERFLOW) != 0u) {
+            OSAddAtomic64(1, &gSurfDepOverflows);
+            if (qi == 1)
+                gSurfOverflowSeqQ1 = seq;
+            else
+                gSurfOverflowSeqQ0 = seq;
+        }
+    }
     const bool wantWbFence = (__atomic_load_n(&gWbFenceEnable, __ATOMIC_ACQUIRE) != 0) &&
                              __atomic_load_n(&wbGartBound, __ATOMIC_ACQUIRE) && wbFenceKva != nullptr;
     syncQueueWbModeLocked(q, wantWbFence);
@@ -3294,6 +4195,23 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     profRecord(q, n, ibDw);
     const uint32_t submitDw = __atomic_load_n(&gq[qi].fdw[ringSlot], __ATOMIC_RELAXED);
     const int32_t submitPid = __atomic_load_n(&gq[qi].fpid[ringSlot], __ATOMIC_RELAXED);
+    if (submitPid > 0) {
+        uint32_t targetIdx = kPidGfxSeqSlots;
+        uint32_t lruIdx = 0u;
+        for (uint32_t slotIdx = 0u; slotIdx < kPidGfxSeqSlots; slotIdx++) {
+            if (pidGfxSeq[slotIdx].pid == submitPid) {
+                targetIdx = slotIdx;
+                break;
+            }
+            if (pidGfxSeq[slotIdx].pid == 0 || pidGfxSeq[slotIdx].tick < pidGfxSeq[lruIdx].tick)
+                lruIdx = slotIdx;
+        }
+        if (targetIdx == kPidGfxSeqSlots)
+            targetIdx = lruIdx;
+        pidGfxSeq[targetIdx].pid = submitPid;
+        pidGfxSeq[targetIdx].seq = seq;
+        pidGfxSeq[targetIdx].tick = ++pidGfxSeqTick;
+    }
     __atomic_store_n(&q.tail, q.tail + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq, seq, __ATOMIC_RELEASE);
     __asm__ __volatile__("sfence" ::: "memory");
@@ -3308,9 +4226,26 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     __asm__ __volatile__("mfence" ::: "memory");
     *reinterpret_cast<volatile uint64_t *>(doorbellKva + q.dbByte) = q.wptr;
     IOLockUnlock(gpuLock);
+    bgAdmitGuard.release();
+    if (qi == 3)
+        OSAddAtomic64(1, &gHiqJobs);
     const int32_t wsPid = __atomic_load_n(&gWsPid, __ATOMIC_ACQUIRE);
     const bool isWsSubmit = (wsPid > 0 && submitPid == wsPid);
-    phxDvfsNoteSubmit(qi == 1, isWsSubmit, submitDw);
+    if (isWsSubmit && (qi == 1 || qi == 3) && __atomic_load_n(&gBgPaceV2, __ATOMIC_ACQUIRE) != 0) {
+        uint64_t remUs = 0ull;
+        uint64_t perUs = 8333ull;
+        uint32_t wsFrame = 0u;
+        if (timeToNextVblUs(&remUs, &perUs, &wsFrame)) {
+            __atomic_store_n(&gWsLastSubmitOtgFrame, wsFrame, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWsLastSubmitOtgValid, 1, __ATOMIC_RELEASE);
+            const uint32_t phUs = static_cast<uint32_t>((remUs <= perUs) ? (perUs - remUs) : 0ull);
+            volatile uint32_t *emaPtr = (submitDw <= 2000u) ? &gWsSmallPhaseEmaUs : &gWsBigPhaseEmaUs;
+            const uint32_t prev = __atomic_load_n(emaPtr, __ATOMIC_RELAXED);
+            const uint32_t next = (prev * 3u + phUs) / 4u;
+            __atomic_store_n(emaPtr, next, __ATOMIC_RELAXED);
+        }
+    }
+    phxDvfsNoteSubmit(qi == 1 || qi == 3, isWsSubmit, submitDw);
     *seqOut = seq;
     return kIOReturnSuccess;
 }
@@ -3619,9 +4554,12 @@ constexpr ScanPipeRegs kScanPipeRegs[kScanPipeNum] = {
 constexpr uint64_t kSdRingOff = 0x6000000ull, kSdWbOff = 0x6010000ull, kSdIbOff = 0x6020000ull, kSdTestOff = 0x6100000ull;
 constexpr uint32_t kSdRingDw = 16384;
 constexpr uint32_t kScanBufCount = 3;
-constexpr uint64_t kScanBufDefaultCap = 32ull << 20;
-constexpr uint64_t kScanBufMaxCap = 64ull << 20;
-constexpr uint64_t kVramCursorReserveSize = 0x80000ull;
+constexpr uint64_t kScanBufMax = 32ull << 20;
+constexpr uint64_t kScanTmrBase = 0x60000000ull;
+constexpr uint64_t kScanBufOff[kScanPipeNum][kScanBufCount] = {
+    {0x08000000ull, 0x0A000000ull, 0x0C000000ull},
+    {0x10000000ull, 0x12000000ull, 0x14000000ull},
+};
 constexpr uint32_t kBlitVmid = 7;
 constexpr uint64_t kSdVaIb = 0x10000000ull, kSdVaTest = 0x20000000ull, kSdVaTestSrc = 0x30000000ull;
 constexpr uint64_t kSdVaBuf[kScanPipeNum][kScanBufCount] = {
@@ -3637,6 +4575,32 @@ static int phxscanout_selftest_sysctl SYSCTL_HANDLER_ARGS {
         return err;
     if (v == 1 && gBringup)
         gScanoutSelftestRes = gBringup->scanoutSelftest();
+    return 0;
+}
+
+static int phxscanout_direct_sysctl SYSCTL_HANDLER_ARGS {
+    int val = __atomic_load_n(&gScanoutDirect, __ATOMIC_ACQUIRE);
+    const int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    const int clamped = (val != 0) ? 1 : 0;
+    if (gBringup)
+        gBringup->onDirectToggle(clamped);
+    else
+        __atomic_store_n(&gScanoutDirect, clamped, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int phxscanout_direct_sync_ms_sysctl SYSCTL_HANDLER_ARGS {
+    int val = __atomic_load_n(&gScanoutDirectSyncMs, __ATOMIC_ACQUIRE);
+    const int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val < 0)
+        val = 0;
+    if (val > 60000)
+        val = 60000;
+    __atomic_store_n(&gScanoutDirectSyncMs, val, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -3690,6 +4654,16 @@ void PhxBringup::sdPut(uint32_t v) {
 
 // the write pointer, in bytes, by register (no doorbell), and its shadow for F32 polling (sdma_v6_0_ring_set_wptr)
 void PhxBringup::sdKick() {
+    if (__atomic_load_n(&gScanoutLightKick, __ATOMIC_RELAXED) != 0) {
+        __asm__ __volatile__("sfence" ::: "memory");
+        vram32(kSdWbOff + 0x10) = sdWp * 4;
+        vram32(kSdWbOff + 0x14) = 0;
+        __asm__ __volatile__("sfence" ::: "memory");
+        hdpFlush();
+        wreg(rSdRbWptr, sdWp * 4);
+        wreg(rSdRbWptrHi, 0);
+        return;
+    }
     __asm__ __volatile__("sfence" ::: "memory");
     (void)static_cast<uint32_t>(vram32(kSdIbOff));
     hdpFlush();
@@ -3919,6 +4893,8 @@ void PhxBringup::scanToGop(uint32_t pipeIdx) {
     wreg(regs.surfAddr, pipeState.gopLo);
     pipeState.scanFront = -1;
     pipeState.scanPrevFront = -1;
+    pipeState.lastProgMcValid = false;
+    pipeState.knownInUseValid = false;
 }
 
 IOReturn PhxBringup::pipeFail(uint32_t pipeIdx, const char *why, IOReturn retVal) {
@@ -3975,33 +4951,16 @@ void PhxBringup::blitReleaseAll() {
     }
     __atomic_store_n(&blitCtx, 0u, __ATOMIC_RELEASE);
     pipe1Mapped = false;
-    scanBufCap[0] = 0ull;
-    scanBufCap[1] = 0ull;
     sdTimeoutRun = 0;
 }
 
-bool PhxBringup::blitSetup(uint32_t reqPipeIdx, uint64_t reqBytes) {
-    const uint64_t sdmaMinAper = kSdTestOff + (1ull << 20);
+bool PhxBringup::blitSetup(uint32_t reqPipeIdx) {
     if (__atomic_load_n(&sdmaBroken, __ATOMIC_ACQUIRE) != nullptr || !fbAper ||
-        fbAperLen < sdmaMinAper || !fbMcBase || !fbPhys)
+        fbAperLen < kScanBufOff[0][kScanBufCount - 1] + kScanBufMax || !fbMcBase || !fbPhys)
         return false;
     if (reqPipeIdx == 1 && hdmiExtDisabled)
         return false;
-    const uint64_t tmrLimit = (fTmrOff > 0ull && fTmrOff < fbSize) ? fTmrOff : fbSize;
-    const uint64_t cursorEnd = fCursorOff ? (fCursorOff + kVramCursorReserveSize) : 0ull;
     if (!blitCtx) {
-        uint64_t pipe0Slots[kScanBufCount] = {0x08000000ull, 0x0A000000ull, 0x0C000000ull};
-        uint64_t pipe0Cap = kScanBufDefaultCap;
-        if (reqPipeIdx == 0u && reqBytes > kScanBufDefaultCap &&
-            fbSize >= 0x28000000ull && tmrLimit >= 0x28000000ull) {
-            pipe0Slots[0] = 0x1C000000ull;
-            pipe0Slots[1] = 0x20000000ull;
-            pipe0Slots[2] = 0x24000000ull;
-            pipe0Cap = kScanBufMaxCap;
-        }
-        const uint64_t pipe0End = pipe0Slots[kScanBufCount - 1] + pipe0Cap;
-        if (pipe0Slots[0] < cursorEnd || pipe0End > fbSize || pipe0End > tmrLimit)
-            return false;
         const uint32_t newCtx = vmidAlloc();
         if (!newCtx)
             return false;
@@ -4020,63 +4979,30 @@ bool PhxBringup::blitSetup(uint32_t reqPipeIdx, uint64_t reqBytes) {
         IOLockUnlock(gpuLock);
         if (vmMapLocal(newCtx, kSdVaIb, fbPhys + kSdIbOff, 4096) != kIOReturnSuccess ||
             vmMapLocal(newCtx, kSdVaTest, fbPhys + kSdTestOff, 1u << 20) != kIOReturnSuccess ||
-            vmMapLocal(newCtx, kSdVaBuf[0][0], fbPhys + pipe0Slots[0], pipe0Cap) != kIOReturnSuccess ||
-            vmMapLocal(newCtx, kSdVaBuf[0][1], fbPhys + pipe0Slots[1], pipe0Cap) != kIOReturnSuccess ||
-            vmMapLocal(newCtx, kSdVaBuf[0][2], fbPhys + pipe0Slots[2], pipe0Cap) != kIOReturnSuccess) {
+            vmMapLocal(newCtx, kSdVaBuf[0][0], fbPhys + kScanBufOff[0][0], kScanBufMax) != kIOReturnSuccess ||
+            vmMapLocal(newCtx, kSdVaBuf[0][1], fbPhys + kScanBufOff[0][1], kScanBufMax) != kIOReturnSuccess ||
+            vmMapLocal(newCtx, kSdVaBuf[0][2], fbPhys + kScanBufOff[0][2], kScanBufMax) != kIOReturnSuccess) {
             __atomic_store_n(&blitCtx, newCtx, __ATOMIC_RELEASE);
             sdmaFailLocked("could not map the scan-out buffers", kIOReturnNoMemory);
             return false;
         }
-        for (uint32_t bufIdx = 0; bufIdx < kScanBufCount; bufIdx++)
-            scanBufOff[0][bufIdx] = pipe0Slots[bufIdx];
-        scanBufCap[0] = pipe0Cap;
         if (!hdmiExtDisabled) {
-            uint64_t pipe1Slots[kScanBufCount] = {0x10000000ull, 0x12000000ull, 0x14000000ull};
-            uint64_t pipe1Cap = 0ull;
-            if (fbSize >= 0x1C000000ull && tmrLimit >= 0x1C000000ull) {
-                pipe1Slots[0] = 0x10000000ull;
-                pipe1Slots[1] = 0x14000000ull;
-                pipe1Slots[2] = 0x18000000ull;
-                pipe1Cap = kScanBufMaxCap;
-            } else if (fbSize >= 0x16000000ull && tmrLimit >= 0x16000000ull) {
-                pipe1Cap = kScanBufDefaultCap;
-            }
-            if (pipe1Cap > 0ull) {
-                if (vmMapLocal(newCtx, kSdVaBuf[1][0], fbPhys + pipe1Slots[0], pipe1Cap) == kIOReturnSuccess &&
-                    vmMapLocal(newCtx, kSdVaBuf[1][1], fbPhys + pipe1Slots[1], pipe1Cap) == kIOReturnSuccess &&
-                    vmMapLocal(newCtx, kSdVaBuf[1][2], fbPhys + pipe1Slots[2], pipe1Cap) == kIOReturnSuccess) {
-                    for (uint32_t bufIdx = 0; bufIdx < kScanBufCount; bufIdx++)
-                        scanBufOff[1][bufIdx] = pipe1Slots[bufIdx];
-                    scanBufCap[1] = pipe1Cap;
+            const uint64_t pipe1End = kScanBufOff[1][kScanBufCount - 1] + kScanBufMax;
+            if (fbSize >= pipe1End && pipe1End <= kScanTmrBase) {
+                if (vmMapLocal(newCtx, kSdVaBuf[1][0], fbPhys + kScanBufOff[1][0], kScanBufMax) == kIOReturnSuccess &&
+                    vmMapLocal(newCtx, kSdVaBuf[1][1], fbPhys + kScanBufOff[1][1], kScanBufMax) == kIOReturnSuccess &&
+                    vmMapLocal(newCtx, kSdVaBuf[1][2], fbPhys + kScanBufOff[1][2], kScanBufMax) == kIOReturnSuccess) {
                     pipe1Mapped = true;
                 } else {
                     IOLog("PhxBringup: pipe 1 triple-buffer mapping failed; pipe 0 unaffected\n");
                 }
             } else {
-                IOLog("PhxBringup: pipe 1 carve-out bounds check failed (fbSize=0x%llx, tmr=0x%llx)\n",
-                      static_cast<unsigned long long>(fbSize), static_cast<unsigned long long>(tmrLimit));
+                IOLog("PhxBringup: pipe 1 carve-out bounds check failed (fbSize=0x%llx, need=0x%llx)\n",
+                      static_cast<unsigned long long>(fbSize), static_cast<unsigned long long>(pipe1End));
             }
         }
         __atomic_store_n(&blitCtx, newCtx, __ATOMIC_RELEASE);
         blitHwDirty = false;
-    } else if (reqPipeIdx == 0u && reqBytes > scanBufCap[0] && reqBytes <= kScanBufMaxCap &&
-               pipe[0].scanFront < 0 && fbSize >= 0x28000000ull && tmrLimit >= 0x28000000ull) {
-        const uint64_t highSlots[kScanBufCount] = {0x1C000000ull, 0x20000000ull, 0x24000000ull};
-        for (uint32_t bufIdx = 0; bufIdx < kScanBufCount; bufIdx++)
-            vmUnmap(blitCtx, kSdVaBuf[0][bufIdx], scanBufCap[0]);
-        if (vmMapLocal(blitCtx, kSdVaBuf[0][0], fbPhys + highSlots[0], kScanBufMaxCap) == kIOReturnSuccess &&
-            vmMapLocal(blitCtx, kSdVaBuf[0][1], fbPhys + highSlots[1], kScanBufMaxCap) == kIOReturnSuccess &&
-            vmMapLocal(blitCtx, kSdVaBuf[0][2], fbPhys + highSlots[2], kScanBufMaxCap) == kIOReturnSuccess) {
-            for (uint32_t bufIdx = 0; bufIdx < kScanBufCount; bufIdx++)
-                scanBufOff[0][bufIdx] = highSlots[bufIdx];
-            scanBufCap[0] = kScanBufMaxCap;
-            IOLockLock(gpuLock);
-            vmFlushTlb(kBlitVmid);
-            IOLockUnlock(gpuLock);
-        } else {
-            sdmaFailLocked("could not expand pipe 0 scan-out buffers", kIOReturnNoMemory);
-            return false;
-        }
     } else if (blitHwDirty) {
         VmCtx &vmEntry = vm[blitCtx - 1];
         const rdna3_gcvm_regs &gcvmRegs = chip->gcvm;
@@ -4116,10 +5042,10 @@ bool PhxBringup::scanSetup(uint32_t pipeIdx, uint64_t bytes, uint64_t gopOffIn) 
     const uint32_t vpVal = rreg(regs.hubpViewport);
     const uint32_t pitchReg = rreg(regs.hubpPitch);
     const uint64_t curAddr = (static_cast<uint64_t>(hiVal & 0xffffu) << 32) | loVal;
+    const uint32_t widthPx = vpVal & 0x3fffu;
     const uint32_t heightPx = (vpVal >> 16) & 0x3fffu;
     const uint32_t pitchPx = (pitchReg & 0x3fffu) + 1u;
-    if (curAddr != fbMcBase + gopOffIn || static_cast<uint64_t>(pitchPx) * 4ull * heightPx != bytes ||
-        bytes > scanBufCap[pipeIdx]) {
+    if (curAddr != fbMcBase + gopOffIn || static_cast<uint64_t>(pitchPx) * 4ull * heightPx != bytes || bytes > kScanBufMax) {
         IOLog("PhxBringup: pipe %u scans 0x%llx (%u rows, pitch %u px), not static frame at 0x%llx of %llu bytes\n",
               pipeIdx, curAddr, heightPx, pitchPx, fbMcBase + gopOffIn, bytes);
         pipeFail(pipeIdx, pipeIdx == 0 ? "pipe 0 is not on the firmware's frame" : "pipe 1 is not on the static frame",
@@ -4129,7 +5055,16 @@ bool PhxBringup::scanSetup(uint32_t pipeIdx, uint64_t bytes, uint64_t gopOffIn) 
     pipeState.gopHi = hiVal;
     pipeState.gopLo = loVal;
     pipeState.gopOff = gopOffIn;
+    pipeState.scanWidth = widthPx;
+    pipeState.scanHeight = heightPx;
+    pipeState.scanPitch = pitchPx * 4u;
     pipeState.scanBytes = bytes;
+    if (pipeIdx == 0u) {
+        PhxDirectStatsDelta resetDelta{};
+        directEngine.onResetAll(false, resetDelta);
+        applyDirectStats(resetDelta);
+        IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+    }
     return true;
 }
 
@@ -4152,7 +5087,7 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
     if (suspended)
         return kIOReturnNotReady;
     ScanPipeState &pipeState = pipe[pipeIdx];
-    if (!gpuReady() || !sdmaLock || !pipeState.lock || !src || !bytes || (bytes & 3) || bytes > kScanBufMaxCap ||
+    if (!gpuReady() || !sdmaLock || !pipeState.lock || !src || !bytes || (bytes & 3) || bytes > kScanBufMax ||
         src->getLength() < bytes)
         return kIOReturnBadArgument;
     if (__atomic_load_n(&sdmaBroken, __ATOMIC_ACQUIRE) != nullptr) {
@@ -4251,10 +5186,10 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
     uint32_t activeBlitCtx = 0;
     if (copyRet == kIOReturnSuccess) {
         IOLockLock(sdmaLock);
-        const bool setupOk = blitSetup(pipeIdx, bytes);
+        const bool setupOk = blitSetup(pipeIdx);
         activeBlitCtx = blitCtx;
         IOLockUnlock(sdmaLock);
-        if (!setupOk || !activeBlitCtx || bytes > scanBufCap[pipeIdx]) {
+        if (!setupOk || !activeBlitCtx) {
             if (__atomic_load_n(&sdmaBroken, __ATOMIC_ACQUIRE) != nullptr)
                 scanToGop(pipeIdx);
             copyRet = kIOReturnNotReady;
@@ -4281,10 +5216,25 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
             for (int candIdx = 0; candIdx < static_cast<int>(kScanBufCount); candIdx++) {
                 if (candIdx == pipeState.scanFront || (pending && candIdx == pipeState.scanPrevFront))
                     continue;
-                const uint64_t candMc = gopMcBase + scanBufOff[pipeIdx][candIdx];
+                if (pipeIdx == 0u &&
+                    (directEngine.slots[candIdx].state == PHX_SLOT_WRITING ||
+                     directEngine.slots[candIdx].state == PHX_SLOT_READY))
+                    continue;
+                const uint64_t candMc = gopMcBase + kScanBufOff[pipeIdx][candIdx];
                 if (candMc != inUseMc && candMc != progMc) {
                     pickedBuf = candIdx;
                     break;
+                }
+            }
+            if (pickedBuf < 0 && pipeIdx == 0u) {
+                for (int candIdx = 0; candIdx < static_cast<int>(kScanBufCount); candIdx++) {
+                    if (candIdx == pipeState.scanFront || (pending && candIdx == pipeState.scanPrevFront))
+                        continue;
+                    const uint64_t candMc = gopMcBase + kScanBufOff[pipeIdx][candIdx];
+                    if (candMc != inUseMc && candMc != progMc) {
+                        pickedBuf = candIdx;
+                        break;
+                    }
                 }
             }
             if (pickedBuf >= 0) {
@@ -4301,16 +5251,42 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
         }
         if (needFlipWait && (rreg(regs.flipCntl) & 0x100u)) {
             const uint64_t fwStartAbs = mach_absolute_time();
-            for (int waitIdx = 0; waitIdx < 500 && (rreg(regs.flipCntl) & 0x100u); waitIdx++)
+            const int savedScanFront = pipeState.scanFront;
+            const uint64_t savedGopOff = pipeState.gopOff;
+            const uint64_t savedScanBytes = pipeState.scanBytes;
+            const uint64_t savedEpoch = (pipeIdx == 0u) ? directEngine.epoch : 0ull;
+            for (int waitIdx = 0; waitIdx < 500; waitIdx++) {
+                if ((rreg(regs.flipCntl) & 0x100u) == 0u)
+                    break;
+                IOLockUnlock(pipeState.lock);
                 IODelay(50);
+                IOLockLock(pipeState.lock);
+                if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&pipeState.broken, __ATOMIC_ACQUIRE) != nullptr ||
+                    !mmio ||
+                    __atomic_load_n(&blitCtx, __ATOMIC_ACQUIRE) != activeBlitCtx ||
+                    pipeState.scanFront != savedScanFront ||
+                    pipeState.gopOff != savedGopOff ||
+                    pipeState.scanBytes != savedScanBytes ||
+                    (pipeIdx == 0u && directEngine.epoch != savedEpoch)) {
+                    copyRet = kIOReturnBusy;
+                    break;
+                }
+            }
             uint64_t fwNs = 0;
             absolutetime_to_nanoseconds(mach_absolute_time() - fwStartAbs, &fwNs);
             OSAddAtomic64(static_cast<SInt64>(fwNs / 1000), &gScanoutFlipWaitUs);
-            if (rreg(regs.flipCntl) & 0x100u) {
+            if (copyRet == kIOReturnSuccess && (rreg(regs.flipCntl) & 0x100u)) {
                 if (pipeIdx == 0)
                     OSAddAtomic64(1, &gScanoutBusy);
                 else
                     OSAddAtomic64(1, &gScanoutP1Busy);
+                copyRet = kIOReturnBusy;
+            }
+            if (copyRet == kIOReturnSuccess && pipeIdx == 0u &&
+                (directEngine.slots[backBuf].state == PHX_SLOT_WRITING ||
+                 directEngine.slots[backBuf].state == PHX_SLOT_READY)) {
+                OSAddAtomic64(1, &gScanoutBusy);
                 copyRet = kIOReturnBusy;
             }
         }
@@ -4369,7 +5345,7 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
             0u,
         };
         IOLockLock(sdmaLock);
-        if (!blitSetup(pipeIdx, bytes)) {
+        if (!blitSetup(pipeIdx)) {
             copyRet = kIOReturnNotReady;
         } else {
             for (uint32_t wordIdx = 0; wordIdx < 8; wordIdx++)
@@ -4398,7 +5374,7 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
             const uint64_t pixelOff = chk->off[sampleIdx] & ~3u;
             if (pixelOff + 4 > bytes)
                 continue;
-            const uint64_t dstOff = scanBufOff[pipeIdx][backBuf] + pixelOff;
+            const uint64_t dstOff = kScanBufOff[pipeIdx][backBuf] + pixelOff;
             if (dstOff + 4 > fbAperLen)
                 continue;
             flushLine(srcPtr + pixelOff);
@@ -4429,9 +5405,12 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
             pipeState.badRun = 0;
     }
     if (copyRet == kIOReturnSuccess) {
-        const uint64_t targetMc = gopMcBase + scanBufOff[pipeIdx][backBuf];
+        const uint64_t targetMc = gopMcBase + kScanBufOff[pipeIdx][backBuf];
         wreg(regs.surfAddrHi, static_cast<uint32_t>(targetMc >> 32));
         wreg(regs.surfAddr, static_cast<uint32_t>(targetMc));
+        pipeState.lastProgMc = targetMc;
+        pipeState.lastProgMcValid = true;
+        pipeState.knownInUseValid = false;
         if (pipeState.scanFront < 0) {
             if (pipeIdx == 0)
                 scanoutState("on");
@@ -4440,6 +5419,12 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
         }
         pipeState.scanPrevFront = pipeState.scanFront;
         pipeState.scanFront = backBuf;
+        if (pipeIdx == 0u) {
+            PhxDirectStatsDelta extDelta{};
+            directEngine.noteExternalFlip(static_cast<uint32_t>(backBuf), extDelta);
+            applyDirectStats(extDelta);
+            OSAddAtomic64(1, &gScanoutCopies);
+        }
         if (pipeIdx == 0u)
             noteOtgVblSample();
     }
@@ -4455,7 +5440,6 @@ IOReturn PhxBringup::scanoutCopyPipe(uint32_t pipeIdx, IOMemoryDescriptor *src, 
     *usOut = elapsedNs / 1000ull;
     if (copyRet == kIOReturnSuccess) {
         if (pipeIdx == 0) {
-            OSAddAtomic64(1, &gScanoutCopies);
             OSAddAtomic64(static_cast<SInt64>(elapsedNs / 1000ull), &gScanoutUsSum);
         } else {
             OSAddAtomic64(1, &gScanoutP1Copies);
@@ -4478,6 +5462,12 @@ void PhxBringup::scanoutReleasePipe(uint32_t pipeIdx) {
         return;
     IOLockLock(pipeState.lock);
     scanToGop(pipeIdx);
+    if (pipeIdx == 0u) {
+        PhxDirectStatsDelta resetDelta{};
+        directEngine.onResetAll(false, resetDelta);
+        applyDirectStats(resetDelta);
+        IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+    }
     IOLockUnlock(pipeState.lock);
 }
 
@@ -4503,10 +5493,23 @@ void PhxBringup::scanoutResetPipe(uint32_t pipeIdx) {
     pipeState.badRun = 0;
     pipeState.scanFront = -1;
     pipeState.scanPrevFront = -1;
+    pipeState.lastProgMc = 0;
+    pipeState.knownInUseMc = 0;
+    pipeState.lastProgMcValid = false;
+    pipeState.knownInUseValid = false;
     pipeState.gopHi = 0;
     pipeState.gopLo = 0;
     pipeState.gopOff = ~0ull;
+    pipeState.scanWidth = 0;
+    pipeState.scanHeight = 0;
+    pipeState.scanPitch = 0;
     pipeState.scanBytes = 0;
+    if (pipeIdx == 0u) {
+        PhxDirectStatsDelta resetDelta{};
+        directEngine.onResetAll(true, resetDelta);
+        applyDirectStats(resetDelta);
+        IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+    }
     if (pipeIdx == 0)
         scanoutState("reset");
     else if (!hdmiExtDisabled)
@@ -4651,7 +5654,7 @@ IOReturn PhxBringup::requestHdmiMode(const phx_hdmi_mode_req *reqIn, uint32_t *o
         return kIOReturnBadArgument;
     if (reqIn->version != 0u && reqIn->version != PHX_HDMI_REQ_VER)
         return kIOReturnBadArgument;
-    if (reqIn->width < 640u || reqIn->width > 7680u || reqIn->height < 480u || reqIn->height > 4320u ||
+    if (reqIn->width < 640u || reqIn->width > 4096u || reqIn->height < 480u || reqIn->height > 2160u ||
         reqIn->refresh_mhz < 24000u || reqIn->refresh_mhz > 360000u)
         return kIOReturnBadArgument;
     IOLockLock(hdmiLock);
@@ -4837,7 +5840,7 @@ static void afFail(int why, uint64_t size, uint64_t used, uint64_t cap, int err)
 }
 
 static int phxalloc_sysctl SYSCTL_HANDLER_ARGS {
-    char b[900];
+    char b[1024];
     int n = snprintf(b, sizeof(b), "refused:");
     for (int i = 0; i < kAfN; i++)
         n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n), " %s=%lld", kAfName[i], (long long)gAfCnt[i]);
@@ -4845,7 +5848,21 @@ static int phxalloc_sysctl SYSCTL_HANDLER_ARGS {
     for (int i = 0; i < 7; i++)
         n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n), i < 4 ? " %s=%lldMiB" : " %s=%lld", kAfPeakName[i],
                       (long long)(i < 4 ? gAfPeak[i] >> 20 : gAfPeak[i]));
-    n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n), "\n");
+    const int hiqReady = (gBringup && gBringup->gfxHiqReady()) ? 1 : 0;
+    n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n),
+                  "\nhiq: mode=%d ready=%d jobs=%lld wait_pkts=%lld dep_done=%lld dep_fb_q1=%lld self_fb_q1=%lld wait_q0=%lld wait_q1=%lld waits=%lld skips=%lld hits=%lld fallbacks=%lld\n",
+                  __atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE), hiqReady,
+                  static_cast<long long>(__atomic_load_n(&gHiqJobs, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gHiqWaitPkts, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gHiqDepDone, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gHiqDepFbQ1, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gHiqSelfFbQ1, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gHiqWaitQ0Pkts, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gHiqWaitQ1Pkts, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gSurfDepWaits, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gSurfDepSkips, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gSurfDepHits, __ATOMIC_RELAXED)),
+                  static_cast<long long>(__atomic_load_n(&gHiqFallbacks, __ATOMIC_RELAXED)));
     return SYSCTL_OUT(req, b, (size_t)n + 1);
 }
 
@@ -4860,7 +5877,7 @@ static int phxgpu_prof_sysctl SYSCTL_HANDLER_ARGS {
 int PhxBringup::profDump(struct sysctl_req *req) {
     struct Ent { uint64_t seq, sub; int32_t pid; uint32_t dw; };
     struct Q { uint64_t fence; uint32_t head, tail, ready, kind; uint64_t pad; Ent e[64]; };
-    struct Snap { uint32_t magic, version, nq, ne; uint64_t now; uint32_t numer, denom; Q q[3]; };
+    struct Snap { uint32_t magic, version, nq, ne; uint64_t now; uint32_t numer, denom; Q q[4]; };
     if (!req->oldptr)
         return SYSCTL_OUT(req, nullptr, sizeof(Snap));
     Snap *s = static_cast<Snap *>(IOMalloc(sizeof(Snap)));
@@ -4869,16 +5886,16 @@ int PhxBringup::profDump(struct sysctl_req *req) {
     bzero(s, sizeof(*s));
     s->magic = 0x46525047;   // 'GPRF'
     s->version = 1;
-    s->nq = 3;
+    s->nq = 4;
     s->ne = 64;
     mach_timebase_info_data_t tb;
     clock_timebase_info(&tb);
     s->numer = tb.numer;
     s->denom = tb.denom;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         const GpuQueue &q = gq[i];
         Q &o = s->q[i];
-        o.kind = q.vcn ? 2 : (q.gfx ? 1 : 0);
+        o.kind = (i == 3) ? 3u : (q.vcn ? 2u : (q.gfx ? 1u : 0u));
         o.ready = q.ready && fbAper;
         if (!o.ready)
             continue;
@@ -4962,8 +5979,560 @@ IOReturn PhxBringup::dispatchScanoutCopy(uint32_t pipeIdx, IOMemoryDescriptor *s
     return copyRet;
 }
 
+uint64_t PhxBringup::monotonicNowNs() {
+    uint64_t ns = 0ull;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+bool PhxBringup::isDirectCallerAllowed(int32_t callerPid, bool callerPriv) {
+    if (callerPriv)
+        return true;
+    const int32_t wsPid = __atomic_load_n(&gWsPid, __ATOMIC_ACQUIRE);
+    if (wsPid > 0 && callerPid == wsPid)
+        return true;
+    char procName[32];
+    bzero(procName, sizeof(procName));
+    proc_selfname(procName, static_cast<int>(sizeof(procName)));
+    return strncmp(procName, "WindowServer", sizeof(procName)) == 0;
+}
+
+void PhxBringup::applyDirectStats(const PhxDirectStatsDelta &delta) {
+    if (delta.busy)
+        OSAddAtomic64(static_cast<SInt64>(delta.busy), &gScanoutDirectBusy);
+    if (delta.stale)
+        OSAddAtomic64(static_cast<SInt64>(delta.stale), &gScanoutDirectStale);
+    if (delta.staleSuperseded)
+        OSAddAtomic64(static_cast<SInt64>(delta.staleSuperseded), &gScanoutDirectStaleSuperseded);
+    if (delta.reclaims)
+        OSAddAtomic64(static_cast<SInt64>(delta.reclaims), &gScanoutDirectReclaims);
+}
+
+PhxDirectHwSnap PhxBringup::snapshotPipe0HwLocked(uint32_t snapFlags) {
+    PhxDirectHwSnap hw{};
+    ScanPipeState &pipeState = pipe[0];
+    const ScanPipeRegs &regs = kScanPipeRegs[0];
+    const bool ready = (chip && chip->id == RDNA3_CHIP_STRIX_POINT) &&
+                       mmio != nullptr &&
+                       !__atomic_load_n(&suspended, __ATOMIC_ACQUIRE) &&
+                       __atomic_load_n(&pipeState.broken, __ATOMIC_ACQUIRE) == nullptr &&
+                       pipeState.scanFront >= 0 &&
+                       pipeState.gopOff != ~0ull &&
+                       pipeState.scanBytes > 0ull;
+    hw.pipe0Ready = ready;
+    hw.pipe1Active = (pipe[1].scanFront >= 0);
+    hw.activeWidth = pipeState.scanWidth;
+    hw.activeHeight = pipeState.scanHeight;
+    hw.activePitch = pipeState.scanPitch;
+    hw.activeBytes = pipeState.scanBytes;
+    if (ready) {
+        hw.gopMcBase = ((static_cast<uint64_t>(pipeState.gopHi & 0xffffu) << 32) | pipeState.gopLo) - pipeState.gopOff;
+        const bool forceHw = (snapFlags & kSnapForceHwRead) != 0u;
+        const bool needPending = (snapFlags & kSnapNeedPending) != 0u;
+        if (forceHw) {
+            hw.inUseMc = (static_cast<uint64_t>(rreg(regs.surfInUseHi) & 0xffffu) << 32) | rreg(regs.surfInUse);
+            hw.progMc = (static_cast<uint64_t>(rreg(regs.surfAddrHi) & 0xffffu) << 32) | rreg(regs.surfAddr);
+            hw.pending = needPending ? ((rreg(regs.flipCntl) & 0x100u) != 0u) : false;
+            if (!needPending)
+                OSAddAtomic64(1, &gScanoutDirectMmioSkipped);
+            if (hw.inUseMc == hw.progMc && (!needPending || !hw.pending)) {
+                pipeState.lastProgMc = hw.progMc;
+                pipeState.lastProgMcValid = true;
+                pipeState.knownInUseMc = hw.inUseMc;
+                pipeState.knownInUseValid = true;
+            }
+        } else {
+            SInt64 skippedReads = 0;
+            if (pipeState.lastProgMcValid) {
+                hw.progMc = pipeState.lastProgMc;
+                skippedReads += 2;
+                if (pipeState.knownInUseValid) {
+                    hw.inUseMc = pipeState.knownInUseMc;
+                    skippedReads += 2;
+                } else {
+                    hw.inUseMc = (static_cast<uint64_t>(rreg(regs.surfInUseHi) & 0xffffu) << 32) | rreg(regs.surfInUse);
+                    if (hw.inUseMc == pipeState.lastProgMc) {
+                        pipeState.knownInUseMc = hw.inUseMc;
+                        pipeState.knownInUseValid = true;
+                    }
+                }
+            } else {
+                hw.inUseMc = (static_cast<uint64_t>(rreg(regs.surfInUseHi) & 0xffffu) << 32) | rreg(regs.surfInUse);
+                hw.progMc = (static_cast<uint64_t>(rreg(regs.surfAddrHi) & 0xffffu) << 32) | rreg(regs.surfAddr);
+                if (hw.inUseMc == hw.progMc) {
+                    pipeState.lastProgMc = hw.progMc;
+                    pipeState.lastProgMcValid = true;
+                    pipeState.knownInUseMc = hw.inUseMc;
+                    pipeState.knownInUseValid = true;
+                }
+            }
+            if (needPending) {
+                hw.pending = (rreg(regs.flipCntl) & 0x100u) != 0u;
+            } else {
+                hw.pending = false;
+                skippedReads += 1;
+            }
+            if (skippedReads > 0)
+                OSAddAtomic64(skippedReads, &gScanoutDirectMmioSkipped);
+        }
+    }
+    return hw;
+}
+
+uint64_t PhxBringup::latestGfxSeqForPid(int32_t pid) const {
+    uint64_t seq = 0ull;
+    if (pid > 0 && gpuLock) {
+        IOLockLock(gpuLock);
+        for (uint32_t idx = 0u; idx < kPidGfxSeqSlots; idx++) {
+            if (pidGfxSeq[idx].pid == pid) {
+                seq = pidGfxSeq[idx].seq;
+                break;
+            }
+        }
+        IOLockUnlock(gpuLock);
+    }
+    if (seq == 0ull)
+        seq = __atomic_load_n(&gSeq, __ATOMIC_ACQUIRE);
+    return seq;
+}
+
+void PhxBringup::onDirectToggle(int newVal) {
+    const int clamped = (newVal != 0) ? 1 : 0;
+    __atomic_store_n(&gScanoutDirect, clamped, __ATOMIC_RELEASE);
+    if (clamped == 0 && pipe[0].lock) {
+        IOLockLock(pipe[0].lock);
+        const PhxDirectHwSnap hw = snapshotPipe0HwLocked();
+        PhxDirectStatsDelta delta{};
+        directEngine.onDisable(hw, monotonicNowNs(), delta);
+        applyDirectStats(delta);
+        IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+        IOLockUnlock(pipe[0].lock);
+    }
+}
+
+IOReturn PhxBringup::directBindSlots(task_t callerTask, int32_t callerPid, bool callerPriv, IOUserClient *client,
+                                     const phxn_scanout_bind_in *inReq, phxn_scanout_bind_out *outResp) {
+    if (!inReq || !outResp || !callerTask || callerPid <= 0 || !pipe[0].lock)
+        return kIOReturnBadArgument;
+    if (inReq->abi_version != PHX_SCANOUT_DIRECT_ABI_VER || inReq->reserved != 0ull)
+        return kIOReturnBadArgument;
+    if (!chip || chip->id != RDNA3_CHIP_STRIX_POINT || !fbPhys || !fbMcBase ||
+        fbAperLen < kScanBufOff[0][kScanBufCount - 1] + kScanBufMax)
+        return kIOReturnUnsupported;
+    if (!isDirectCallerAllowed(callerPid, callerPriv))
+        return kIOReturnNotPrivileged;
+
+    const bool unbind = (inReq->flags & PHX_SD_BIND_F_UNBIND) != 0u;
+    if (!unbind) {
+        if (inReq->flags != 0u || inReq->slot_size != PHX_SCANOUT_DIRECT_SLOT_STRIDE)
+            return kIOReturnBadArgument;
+        for (uint32_t slotIdx = 0u; slotIdx < PHX_SCANOUT_DIRECT_SLOT_COUNT; slotIdx++) {
+            const uint64_t slotVa = inReq->slot_va[slotIdx];
+            if (slotVa < 0x100000ull ||
+                (slotVa & (PHX_SCANOUT_DIRECT_VA_ALIGN - 1ull)) != 0ull ||
+                slotVa + inReq->slot_size <= slotVa ||
+                slotVa + inReq->slot_size > 0x00007FFFFFFFE000ull)
+                return kIOReturnBadArgument;
+        }
+        for (uint32_t leftIdx = 0u; leftIdx < PHX_SCANOUT_DIRECT_SLOT_COUNT; leftIdx++) {
+            for (uint32_t rightIdx = leftIdx + 1u; rightIdx < PHX_SCANOUT_DIRECT_SLOT_COUNT; rightIdx++) {
+                const uint64_t leftVa = inReq->slot_va[leftIdx];
+                const uint64_t rightVa = inReq->slot_va[rightIdx];
+                if (!(leftVa + inReq->slot_size <= rightVa || rightVa + inReq->slot_size <= leftVa))
+                    return kIOReturnBadArgument;
+            }
+        }
+    } else if ((inReq->flags & ~PHX_SD_BIND_F_UNBIND) != 0u) {
+        return kIOReturnBadArgument;
+    }
+
+    bzero(outResp, sizeof(*outResp));
+    IOLockLock(pipe[0].lock);
+    PhxDirectStatsDelta delta{};
+    if (unbind) {
+        if (directBind.active && directBind.task == callerTask && directBind.pid == callerPid) {
+            directBind = DirectBind{};
+            directEngine.onClientExit(callerPid, delta);
+            IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+        }
+    } else {
+        directBind.task = callerTask;
+        directBind.pid = callerPid;
+        directBind.active = true;
+        for (uint32_t slotIdx = 0u; slotIdx < PHX_SCANOUT_DIRECT_SLOT_COUNT; slotIdx++)
+            directBind.va[slotIdx] = inReq->slot_va[slotIdx];
+        directBind.size = inReq->slot_size;
+        directBind.binderClient = client;
+    }
+    const PhxDirectHwSnap hw = snapshotPipe0HwLocked();
+    outResp->abi_version = PHX_SCANOUT_DIRECT_ABI_VER;
+    outResp->flags = (__atomic_load_n(&gScanoutDirect, __ATOMIC_ACQUIRE) ? PHX_SD_BINDOUT_F_ENABLED : 0u) |
+                     (hw.pipe0Ready ? PHX_SD_BINDOUT_F_PIPE0_READY : 0u) |
+                     (hw.pipe1Active ? PHX_SD_BINDOUT_F_PIPE1_ON : 0u);
+    outResp->slot_count = PHX_SCANOUT_DIRECT_SLOT_COUNT;
+    outResp->active_width = hw.activeWidth;
+    outResp->active_height = hw.activeHeight;
+    outResp->active_pitch = hw.activePitch;
+    outResp->slot_max_bytes = PHX_SCANOUT_DIRECT_SLOT_STRIDE;
+    outResp->active_bytes = hw.activeBytes;
+    outResp->epoch = directEngine.epoch;
+    applyDirectStats(delta);
+    IOLockUnlock(pipe[0].lock);
+    return kIOReturnSuccess;
+}
+
+bool PhxBringup::matchDirectSlot(task_t callerTask, int32_t callerPid, uint64_t va, uint64_t size,
+                                 uint32_t *slotOut, uint64_t *physOut) {
+    if (!callerTask || callerPid <= 0 || !pipe[0].lock || !fbPhys || !slotOut || !physOut)
+        return false;
+    if (size != PHX_SCANOUT_DIRECT_SLOT_STRIDE)
+        return false;
+    bool matched = false;
+    IOLockLock(pipe[0].lock);
+    if (directBind.active &&
+        directBind.task == callerTask &&
+        directBind.pid == callerPid &&
+        directBind.size == size) {
+        for (uint32_t slotIdx = 0u; slotIdx < PHX_SCANOUT_DIRECT_SLOT_COUNT; slotIdx++) {
+            if (directBind.va[slotIdx] == va) {
+                *slotOut = slotIdx;
+                *physOut = fbPhys + kScanBufOff[0][slotIdx];
+                matched = true;
+                break;
+            }
+        }
+    }
+    IOLockUnlock(pipe[0].lock);
+    return matched;
+}
+
+IOReturn PhxBringup::directAcquire(task_t callerTask, int32_t callerPid,
+                                   const phxn_scanout_acquire_in *inReq, phxn_scanout_acquire_out *outResp) {
+    if (!inReq || !outResp || !callerTask || callerPid <= 0 || !pipe[0].lock)
+        return kIOReturnBadArgument;
+    if (inReq->abi_version != PHX_SCANOUT_DIRECT_ABI_VER)
+        return kIOReturnBadArgument;
+    const bool enabled = __atomic_load_n(&gScanoutDirect, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t syncMs = static_cast<uint32_t>(__atomic_load_n(&gScanoutDirectSyncMs, __ATOMIC_ACQUIRE));
+    IOLockLock(pipe[0].lock);
+    const bool bound = directBind.active && directBind.task == callerTask && directBind.pid == callerPid;
+    const PhxDirectHwSnap hw = snapshotPipe0HwLocked(0u);
+    PhxDirectStatsDelta delta{};
+    directEngine.acquire(*inReq, callerPid, bound, enabled, hw, monotonicNowNs(), syncMs, *outResp, delta);
+    applyDirectStats(delta);
+    if ((inReq->flags & PHX_SD_ACQ_F_RETURN_EXT_GEN) != 0u) {
+        const uint64_t copies = static_cast<uint64_t>(__atomic_load_n(&gScanoutCopies, __ATOMIC_ACQUIRE));
+        const uint64_t reclaims = static_cast<uint64_t>(__atomic_load_n(&gScanoutDirectReclaims, __ATOMIC_ACQUIRE));
+        outResp->reserved = phx_sd_pack_ext_gen(copies, reclaims);
+    }
+    IOLockUnlock(pipe[0].lock);
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::directCommitWithSeq(task_t callerTask, int32_t callerPid,
+                                         const phxn_scanout_commit_in *inReq, uint64_t resolvedSeq,
+                                         phxn_scanout_commit_out *outResp) {
+    if (!inReq || !outResp || !callerTask || callerPid <= 0 || !pipe[0].lock)
+        return kIOReturnBadArgument;
+    if (inReq->abi_version != PHX_SCANOUT_DIRECT_ABI_VER)
+        return kIOReturnBadArgument;
+    const bool enabled = __atomic_load_n(&gScanoutDirect, __ATOMIC_ACQUIRE) != 0;
+    IOLockLock(pipe[0].lock);
+    const ScanPipeState &pipeState = pipe[0];
+    const bool pipe0ReadySoft = (chip && chip->id == RDNA3_CHIP_STRIX_POINT) &&
+                                mmio != nullptr &&
+                                !__atomic_load_n(&suspended, __ATOMIC_ACQUIRE) &&
+                                __atomic_load_n(&pipeState.broken, __ATOMIC_ACQUIRE) == nullptr &&
+                                pipeState.scanFront >= 0 &&
+                                pipeState.gopOff != ~0ull &&
+                                pipeState.scanBytes > 0ull;
+    bool slotPinnedSoft = false;
+    if (pipe0ReadySoft && inReq->slot_idx < PHX_SCANOUT_DIRECT_SLOT_COUNT) {
+        const uint64_t gopMcBase = ((static_cast<uint64_t>(pipeState.gopHi & 0xffffu) << 32) | pipeState.gopLo) - pipeState.gopOff;
+        const uint64_t slotMc = gopMcBase + kScanBufOff[0][inReq->slot_idx];
+        if (static_cast<int>(inReq->slot_idx) == pipeState.scanFront ||
+            (pipeState.lastProgMcValid && slotMc == pipeState.lastProgMc) ||
+            (pipeState.knownInUseValid && slotMc == pipeState.knownInUseMc)) {
+            slotPinnedSoft = true;
+        }
+    }
+    OSAddAtomic64(5, &gScanoutDirectMmioSkipped);
+    PhxDirectStatsDelta delta{};
+    const bool ok = directEngine.commitFast(*inReq, callerPid, resolvedSeq, enabled, pipe0ReadySoft, slotPinnedSoft,
+                                            monotonicNowNs(), *outResp, delta);
+    applyDirectStats(delta);
+    IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+    IOLockUnlock(pipe[0].lock);
+    return ok ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+IOReturn PhxBringup::directCommit(task_t callerTask, int32_t callerPid,
+                                  const phxn_scanout_commit_in *inReq, phxn_scanout_commit_out *outResp) {
+    if (!inReq || !outResp || !callerTask || callerPid <= 0 || !pipe[0].lock)
+        return kIOReturnBadArgument;
+    if (inReq->abi_version != PHX_SCANOUT_DIRECT_ABI_VER)
+        return kIOReturnBadArgument;
+    uint64_t resolvedSeq = inReq->gfx_seq;
+    if (resolvedSeq == 0ull)
+        resolvedSeq = latestGfxSeqForPid(callerPid);
+    return directCommitWithSeq(callerTask, callerPid, inReq, resolvedSeq, outResp);
+}
+
+IOReturn PhxBringup::directAbort(task_t callerTask, int32_t callerPid, const phxn_scanout_abort_in *inReq) {
+    if (!inReq || !callerTask || callerPid <= 0 || !pipe[0].lock)
+        return kIOReturnBadArgument;
+    if (inReq->abi_version != PHX_SCANOUT_DIRECT_ABI_VER)
+        return kIOReturnBadArgument;
+    IOLockLock(pipe[0].lock);
+    const PhxDirectHwSnap hw = snapshotPipe0HwLocked();
+    PhxDirectStatsDelta delta{};
+    directEngine.abort(*inReq, callerPid, hw, monotonicNowNs(), delta);
+    applyDirectStats(delta);
+    IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+    IOLockUnlock(pipe[0].lock);
+    return kIOReturnSuccess;
+}
+
+void PhxBringup::onDirectClientClose(task_t callerTask, int32_t callerPid, IOUserClient *client, bool hadLocalVram) {
+    if (!pipe[0].lock)
+        return;
+    IOLockLock(pipe[0].lock);
+    bool cleared = false;
+    if (directBind.active && directBind.binderClient == client) {
+        directBind = DirectBind{};
+        cleared = true;
+    }
+    if (cleared || (hadLocalVram && callerPid > 0)) {
+        PhxDirectStatsDelta delta{};
+        directEngine.onClientExit(callerPid, delta);
+        applyDirectStats(delta);
+        IOLockWakeup(pipe[0].lock, &directCommitEvent, false);
+    }
+    IOLockUnlock(pipe[0].lock);
+}
+
+IOReturn PhxBringup::scanoutFlipDirect(PhxScanFlipDirectArgs *args) {
+    if (!args || args->magic != PHX_SCANOUT_DIRECT_MAGIC || args->abi_version != PHX_SCANOUT_DIRECT_ABI_VER)
+        return kIOReturnBadArgument;
+    args->flipped_slot = PHX_SCANOUT_DIRECT_SLOT_INVALID;
+    args->us = 0ull;
+    args->wait_gpu_us = 0ull;
+    args->result_flags = PHX_FLIPDIR_R_FALLBACK_SYS;
+
+    if (args->pipe_idx != PHX_SCANOUT_DIRECT_PIPE)
+        return kIOReturnUnsupported;
+    if (__atomic_load_n(&gScanoutDirect, __ATOMIC_ACQUIRE) == 0)
+        return kIOReturnUnsupported;
+    if (!chip || chip->id != RDNA3_CHIP_STRIX_POINT || !mmio || !pipe[0].lock || !gpuReady() ||
+        __atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) {
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        return kIOReturnNotReady;
+    }
+    if ((args->flags & PHX_FLIPDIR_F_10BIT) == 0u || args->surface_id == 0u ||
+        args->bytes == 0ull || args->bytes > kScanBufMax ||
+        args->bytes != static_cast<uint64_t>(args->height) * static_cast<uint64_t>(args->pitch)) {
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        return kIOReturnBadArgument;
+    }
+
+    const uint64_t startAbs = mach_absolute_time();
+    uint32_t chosenSlot = PHX_SCANOUT_DIRECT_SLOT_INVALID;
+    uint64_t chosenLease = 0ull;
+    uint64_t chosenEpoch = 0ull;
+    uint64_t waitSeq = 0ull;
+    int32_t waitPid = args->caller_pid;
+    bool waitedWrite = false;
+
+    IOLockLock(pipe[0].lock);
+    if (pipe[0].scanFront < 0 || __atomic_load_n(&pipe[0].broken, __ATOMIC_ACQUIRE) != nullptr ||
+        __atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(pipe[0].lock);
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        return kIOReturnNotReady;
+    }
+    if ((args->flags & PHX_FLIPDIR_F_NOTE_SID) != 0u)
+        directEngine.notePipe0Sid(args->surface_id);
+    if (args->bytes != pipe[0].scanBytes || args->pitch != pipe[0].scanPitch ||
+        args->width != pipe[0].scanWidth || args->height != pipe[0].scanHeight) {
+        IOLockUnlock(pipe[0].lock);
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        return kIOReturnBadArgument;
+    }
+
+    uint64_t writeWaitDeadline = 0ull;
+    clock_interval_to_deadline(2000u, kMicrosecondScale, &writeWaitDeadline);
+    for (;;) {
+        const PhxDirectHwSnap hw = snapshotPipe0HwLocked(0u);
+        PhxDirectStatsDelta delta{};
+        directEngine.reconcile(hw, monotonicNowNs(), delta);
+        applyDirectStats(delta);
+        if (!hw.pipe0Ready || __atomic_load_n(&gScanoutDirect, __ATOMIC_ACQUIRE) == 0) {
+            IOLockUnlock(pipe[0].lock);
+            OSAddAtomic64(1, &gScanoutDirectFallbacks);
+            return kIOReturnNotReady;
+        }
+        chosenSlot = directEngine.findReadySlot(args->surface_id, args->width, args->height, args->pitch, args->bytes);
+        if (chosenSlot != PHX_SCANOUT_DIRECT_SLOT_INVALID)
+            break;
+        if (!directEngine.hasWritingSlot(args->surface_id) || mach_absolute_time() >= writeWaitDeadline) {
+            IOLockUnlock(pipe[0].lock);
+            OSAddAtomic64(1, &gScanoutDirectFallbacks);
+            return kIOReturnNotFound;
+        }
+        waitedWrite = true;
+        IOLockSleepDeadline(pipe[0].lock, &directCommitEvent, writeWaitDeadline, THREAD_UNINT);
+    }
+    chosenLease = directEngine.slots[chosenSlot].leaseId;
+    chosenEpoch = directEngine.epoch;
+    waitSeq = directEngine.slots[chosenSlot].gfxSeq;
+    if (waitPid <= 0)
+        waitPid = directEngine.slots[chosenSlot].ownerPid;
+    IOLockUnlock(pipe[0].lock);
+
+    if (waitSeq == 0ull) {
+        if ((args->flags & PHX_FLIPDIR_F_HAS_SEQ) != 0u && args->target_seq != 0ull)
+            waitSeq = args->target_seq;
+        else
+            waitSeq = __atomic_load_n(&gSeq, __ATOMIC_ACQUIRE);
+    }
+    if (waitPid > 0)
+        __atomic_store_n(&gWsPid, waitPid, __ATOMIC_RELEASE);
+
+    const uint64_t waitStartAbs = mach_absolute_time();
+    const int sleepStepUs = __atomic_load_n(&gWaitSleepUs, __ATOMIC_RELAXED);
+    bool gpuReadyNow = scanoutGpuDone(waitPid, waitSeq);
+    if (!gpuReadyNow) {
+        uint64_t limitAbs = 0ull;
+        uint64_t legacyStepAbs = 0ull;
+        nanoseconds_to_absolutetime(50ull * 1000000ull, &limitAbs);
+        nanoseconds_to_absolutetime(50ull * 1000ull, &legacyStepAbs);
+        const uint64_t maxDeadline = waitStartAbs + limitAbs;
+        const uint64_t emaWaitUs = __atomic_load_n(&gScanoutWaitEmaUs, __ATOMIC_RELAXED);
+        const uint32_t coarseStepUs = (sleepStepUs == 100)
+                                          ? 180u
+                                          : ((sleepStepUs > 0 && sleepStepUs < 150) ? 160u : static_cast<uint32_t>(sleepStepUs));
+        const uint32_t fineStepUs = (sleepStepUs == 100)
+                                        ? 90u
+                                        : ((sleepStepUs > 100) ? 100u : static_cast<uint32_t>(sleepStepUs));
+        for (int spinIter = 0; !gpuReadyNow; spinIter++) {
+            const uint64_t nowAbs = mach_absolute_time();
+            const uint64_t elapsedAbs = nowAbs - waitStartAbs;
+            if (elapsedAbs >= limitAbs)
+                break;
+            if (sleepStepUs <= 0) {
+                if (spinIter < 4)
+                    IODelay(10);
+                else
+                    clock_delay_until(nowAbs + legacyStepAbs);
+            } else {
+                uint64_t elapsedNs = 0ull;
+                absolutetime_to_nanoseconds(elapsedAbs, &elapsedNs);
+                const uint64_t elapsedUs = elapsedNs / 1000ull;
+                const bool nearDone = (emaWaitUs > 0ull && elapsedUs + 350ull >= emaWaitUs) || (elapsedUs >= 600ull);
+                const uint32_t curStepUs = nearDone ? fineStepUs : coarseStepUs;
+                uint64_t sleepDeadline = 0ull;
+                clock_interval_to_deadline(curStepUs, kMicrosecondScale, &sleepDeadline);
+                if (sleepDeadline > maxDeadline)
+                    sleepDeadline = maxDeadline;
+                uint32_t waitToken = 0u;
+                assert_wait_deadline(reinterpret_cast<event_t>(&waitToken), THREAD_UNINT, sleepDeadline);
+                thread_block(THREAD_CONTINUE_NULL);
+                OSAddAtomic64(1, &gWaitSleepN);
+            }
+            gpuReadyNow = scanoutGpuDone(waitPid, waitSeq);
+        }
+    }
+    uint64_t waitNs = 0ull;
+    absolutetime_to_nanoseconds(mach_absolute_time() - waitStartAbs, &waitNs);
+    const uint64_t waitGpuUs = waitNs / 1000ull;
+    args->wait_gpu_us = waitGpuUs;
+    args->target_seq = waitSeq;
+    OSAddAtomic64(static_cast<SInt64>(waitGpuUs), &gScanoutDirectGpuWaitUs);
+    if (gpuReadyNow && waitGpuUs > 0ull) {
+        const uint64_t prevEma = __atomic_load_n(&gScanoutWaitEmaUs, __ATOMIC_RELAXED);
+        const uint64_t nextEma = (prevEma == 0ull) ? waitGpuUs : ((prevEma * 3ull + waitGpuUs) / 4ull);
+        __atomic_store_n(&gScanoutWaitEmaUs, nextEma, __ATOMIC_RELAXED);
+    }
+    if (!gpuReadyNow) {
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        uint64_t totalNs = 0ull;
+        absolutetime_to_nanoseconds(mach_absolute_time() - startAbs, &totalNs);
+        args->us = totalNs / 1000ull;
+        return kIOReturnBusy;
+    }
+
+    const ScanPipeRegs &regs = kScanPipeRegs[0];
+    bool triggerBoost = false;
+    bool wasPending = false;
+    IOLockLock(pipe[0].lock);
+    if (__atomic_load_n(&gScanoutDirect, __ATOMIC_ACQUIRE) == 0 ||
+        __atomic_load_n(&suspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&pipe[0].broken, __ATOMIC_ACQUIRE) != nullptr ||
+        pipe[0].scanFront < 0) {
+        IOLockUnlock(pipe[0].lock);
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        return kIOReturnNotReady;
+    }
+    if ((rreg(regs.hubpCntl) >> 28) & 7u) {
+        const IOReturn failRet = pipeFail(0u, "pipe 0 underflowed", kIOReturnIOError);
+        PhxDirectStatsDelta resetDelta{};
+        directEngine.onResetAll(false, resetDelta);
+        applyDirectStats(resetDelta);
+        IOLockUnlock(pipe[0].lock);
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        return failRet;
+    }
+    const PhxDirectHwSnap hw = snapshotPipe0HwLocked();
+    PhxDirectStatsDelta delta{};
+    directEngine.reconcile(hw, monotonicNowNs(), delta);
+    applyDirectStats(delta);
+    const PhxDirectSlot &slot = directEngine.slots[chosenSlot];
+    if (!hw.pipe0Ready ||
+        directEngine.epoch != chosenEpoch ||
+        slot.state != PHX_SLOT_READY ||
+        slot.leaseId != chosenLease ||
+        slot.surfaceId != args->surface_id ||
+        PhxScanoutDirectEngine::isHwPinned(chosenSlot, hw)) {
+        IOLockUnlock(pipe[0].lock);
+        OSAddAtomic64(1, &gScanoutDirectFallbacks);
+        return kIOReturnAborted;
+    }
+    wasPending = hw.pending;
+    const uint64_t targetMc = hw.gopMcBase + kScanBufOff[0][chosenSlot];
+    wreg(regs.surfAddrHi, static_cast<uint32_t>(targetMc >> 32));
+    wreg(regs.surfAddr, static_cast<uint32_t>(targetMc));
+    pipe[0].lastProgMc = targetMc;
+    pipe[0].lastProgMcValid = true;
+    pipe[0].knownInUseValid = false;
+    pipe[0].scanPrevFront = pipe[0].scanFront;
+    pipe[0].scanFront = static_cast<int>(chosenSlot);
+    directEngine.markPendingFlip(chosenSlot);
+    noteOtgVblSample();
+    if (sdmaLock) {
+        IOLockLock(sdmaLock);
+        triggerBoost = phxBoostNoteFrameLocked(waitGpuUs, wasPending);
+        IOLockUnlock(sdmaLock);
+    }
+    IOLockUnlock(pipe[0].lock);
+
+    if (triggerBoost)
+        phxBoostSchedule();
+    OSAddAtomic64(1, &gScanoutDirectFlips);
+    uint64_t totalNs = 0ull;
+    absolutetime_to_nanoseconds(mach_absolute_time() - startAbs, &totalNs);
+    args->flipped_slot = chosenSlot;
+    args->us = totalNs / 1000ull;
+    args->result_flags = PHX_FLIPDIR_R_FLIPPED |
+                         (wasPending ? PHX_FLIPDIR_R_TRIPLE_HIT : 0u) |
+                         (waitedWrite ? PHX_FLIPDIR_R_WAITED_WRITE : 0u);
+    return kIOReturnSuccess;
+}
+
 IOReturn PhxBringup::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                           void *param3, void *param4) {
+    if (functionName && functionName->isEqualTo(PHX_PF_SCANOUT_FLIP_DIRECT)) {
+        return scanoutFlipDirect(static_cast<PhxScanFlipDirectArgs *>(param1));
+    }
     if (functionName && functionName->isEqualTo("phxGpuSeq")) {
         if (!param1)
             return kIOReturnBadArgument;
@@ -5276,50 +6845,29 @@ IOReturn PhxBringup::pspCtl(uint32_t op, uint32_t arg, uint64_t out[4]) {
     if (!ringMc) {
         r = kIOReturnNotReady;
     } else if (op == 1 && chip->id == RDNA3_CHIP_STRIX_POINT &&
-               (!arg || arg > 0x10000000u || fbSize < 0x20000000ull)) {
+               (!arg || arg > 0x10000000u || fbSize < 0x40000000ull)) {
         r = kIOReturnBadArgument;    // Strix: pass the LOAD_TOC response's tmr_size (0x8900000 on the 880M)
     } else if (op == 1) {
         uint32_t size = arg ? arg : 0x400000u;
-        bool tmrLayoutOk = true;
         if (chip->id == RDNA3_CHIP_STRIX_POINT) {
-            if (fbSize >= 0x40000000ull) {
-                size = (size + 0xFFFFFu) & ~0xFFFFFu;
-                tmrOff = fbSize - 0x20000000ull;
-            } else {
-                const uint64_t topReserve = 0x200000ull;
-                const uint64_t alignedSize = (static_cast<uint64_t>(size) + 0x1FFFFFull) & ~0x1FFFFFull;
-                if (alignedSize > 0x10000000ull || fbSize <= topReserve + alignedSize) {
-                    tmrLayoutOk = false;
-                } else {
-                    const uint64_t candidateOff = (fbSize - topReserve - alignedSize) & ~0x1FFFFFull;
-                    if (candidateOff < 0x0E000000ull) {
-                        tmrLayoutOk = false;
-                    } else {
-                        size = static_cast<uint32_t>(alignedSize);
-                        tmrOff = candidateOff;
-                    }
-                }
-            }
+            // PSP 14.0.0 (Linux boot_time_tmr = false) wants a TMR as large as LOAD_TOC says, far more than the 16 MiB
+            // window below fw_buf: put it where Linux's allocator does, 512 MiB below the top of VRAM, 1 MiB aligned.
+            size = (size + 0xFFFFFu) & ~0xFFFFFu;
+            tmrOff = fbSize - 0x20000000ull;
             tmrMc = fbMcBase + tmrOff;
         } else if (size > PHX_VRAM_TMR_CAP) {
             size = PHX_VRAM_TMR_CAP;
         }
-        if (!tmrLayoutOk) {
-            r = kIOReturnBadArgument;
-        } else {
-            tmrSize = size;
-            uint64_t tmrPa = fbPhys + tmrOff;
-            uint32_t tmrWords[6] = {static_cast<uint32_t>(tmrMc), static_cast<uint32_t>(tmrMc >> 32), size, 0x2u,
-                                    static_cast<uint32_t>(tmrPa), static_cast<uint32_t>(tmrPa >> 32)};
-            r = pspRunCmd(PHX_PSP_GFX_CMD_SETUP_TMR, tmrWords, 6, out);
-            if (r == kIOReturnSuccess) {
-                tmrSetUp = true;
-                fTmrOff = tmrOff;
-                fTmrSize = tmrSize;
-                setProperty("phx-vram-tmr-off", fTmrOff, 64);
-                setProperty("phx-vram-tmr-size", fTmrSize, 64);
-            }
-        }
+        tmrSize = size;
+        // psp_gfx_cmd_setup_tmr (Linux psp_prep_tmr_cmd_buf): buf_phy_addr = TMR MC address, buf_size,
+        // bitfield(virt_phy_addr=1 => 0x2), system_phy_addr = the REAL system-physical address of the TMR
+        // (amdgpu_gmc_vram_pa = mc - vram_start + vram_base_offset = fbPhys + tmrOff on this UMA part).
+        uint64_t tmrPa = fbPhys + tmrOff;
+        uint32_t u[6] = {static_cast<uint32_t>(tmrMc), static_cast<uint32_t>(tmrMc >> 32), size, 0x2u,
+                         static_cast<uint32_t>(tmrPa), static_cast<uint32_t>(tmrPa >> 32)};
+        r = pspRunCmd(PHX_PSP_GFX_CMD_SETUP_TMR, u, 6, out);
+        if (r == kIOReturnSuccess)
+            tmrSetUp = true;
     } else if (op == 2) {
         r = pspRunCmd(PHX_PSP_GFX_CMD_AUTOLOAD_RLC, nullptr, 0, out);
     } else {
@@ -5444,6 +6992,7 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxvcn_jobs);
         sysctl_register_oid(&sysctl__debug_phxvcn_bar0_skips);
         sysctl_register_oid(&sysctl__debug_phxscanout_verify);
+        sysctl_register_oid(&sysctl__debug_phxscanout_light_kick);
         sysctl_register_oid(&sysctl__debug_phxscanout_state);
         sysctl_register_oid(&sysctl__debug_phxscanout_copies);
         sysctl_register_oid(&sysctl__debug_phxscanout_us_sum);
@@ -5462,6 +7011,17 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxscanout_p1_copies);
         sysctl_register_oid(&sysctl__debug_phxscanout_p1_state);
         sysctl_register_oid(&sysctl__debug_phxscanout_p1_busy);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_sync_ms);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_flips);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_fallbacks);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_busy);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_stale);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_stale_superseded);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_reclaims);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_gpuwait_us);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_piggyback_commits);
+        sysctl_register_oid(&sysctl__debug_phxscanout_direct_mmio_skipped);
         sysctl_register_oid(&sysctl__debug_phx_hdmi_req_seq);
         sysctl_register_oid(&sysctl__debug_phx_hdmi_switching);
         sysctl_register_oid(&sysctl__debug_phxva_maps);
@@ -5485,6 +7045,7 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxcpu_mode);
         sysctl_register_oid(&sysctl__debug_phxcpu_epp);
         sysctl_register_oid(&sysctl__debug_phxalib);
+        sysctl_register_oid(&sysctl__debug_phxalib_auto);
         sysctl_register_oid(&sysctl__debug_phxalib_status);
         sysctl_register_oid(&sysctl__debug_phxpm);
         sysctl_register_oid(&sysctl__debug_phxpm_table);
@@ -5526,10 +7087,36 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_vbl_gated_us);
         sysctl_register_oid(&sysctl__debug_phx_vbl_ws_gated_n);
         sysctl_register_oid(&sysctl__debug_phx_vbl_period_us);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_v2);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_status);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_v2_hits);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_postflip);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_soft_esc);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_hard_esc);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_defuse);
+        sysctl_register_oid(&sysctl__debug_phx_bg_pace_game_byp);
         sysctl_register_oid(&sysctl__debug_phx_dvfs_auto);
         sysctl_register_oid(&sysctl__debug_phx_dvfs_status);
         sysctl_register_oid(&sysctl__debug_phx_dvfs_t2_wait_us);
         sysctl_register_oid(&sysctl__debug_phx_dvfs_t2_dw);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_hiq);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_hiq_ready);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_hiq_jobs);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_hiq_wait_pkts);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_hiq_fallbacks);
+        sysctl_register_oid(&sysctl__debug_phx_q3_dep_done);
+        sysctl_register_oid(&sysctl__debug_phx_q3_dep_fb_q1);
+        sysctl_register_oid(&sysctl__debug_phx_q3_self_fb_q1);
+        sysctl_register_oid(&sysctl__debug_phx_q3_wait_q0_pkts);
+        sysctl_register_oid(&sysctl__debug_phx_q3_wait_q1_pkts);
+        sysctl_register_oid(&sysctl__debug_phx_surf_dep_calls);
+        sysctl_register_oid(&sysctl__debug_phx_surf_dep_writes);
+        sysctl_register_oid(&sysctl__debug_phx_surf_dep_hits);
+        sysctl_register_oid(&sysctl__debug_phx_surf_dep_skips);
+        sysctl_register_oid(&sysctl__debug_phx_surf_dep_waits);
+        sysctl_register_oid(&sysctl__debug_phx_surf_dep_overflows);
+        sysctl_register_oid(&sysctl__debug_phx_surf_dep_stale);
+        sysctl_register_oid(&sysctl__debug_phx_gfx_hiq_status);
         phxPowerStart();
     }
     if (type != PHXN_UC_TYPE)
@@ -5557,6 +7144,8 @@ bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, U
         return false;
     privileged = clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     task = owningTask;
+    clientPid = proc_selfpid();
+    hasLocalVramBo = false;
     lock = IOLockAlloc();
     bos = static_cast<Bo *>(IOMallocZero(sizeof(Bo) * PHXN_MAX_BOS));
     maps = static_cast<Map *>(IOMallocZero(sizeof(Map) * kMaxMaps));
@@ -5582,7 +7171,7 @@ void IOAccelPhxNativeClient::freeAll() {
     if (!bos)
         return;
     for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
-        if (bos[h].md)
+        if (bos[h].isOccupied())
             boRelease(bos[h]);
 }
 
@@ -5601,6 +7190,8 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     freeAll();
     if (lock)
         IOLockUnlock(lock);
+    if (owner)
+        owner->onDirectClientClose(task, clientPid, this, hasLocalVramBo);
     if (sessionClaimed && owner) {
         owner->releaseSession();
         sessionClaimed = false;
@@ -5610,6 +7201,8 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 }
 
 void IOAccelPhxNativeClient::free() {
+    if (owner)
+        owner->onDirectClientClose(task, clientPid, this, hasLocalVramBo);
     if (vmid && owner) {
         owner->vmidFree(vmid, lastSeq);
         vmid = 0;
@@ -5627,7 +7220,7 @@ void IOAccelPhxNativeClient::free() {
 }
 
 IOAccelPhxNativeClient::Bo *IOAccelPhxNativeClient::findBo(uint32_t h) {
-    if (h == 0 || h >= PHXN_MAX_BOS || !bos[h].md)
+    if (h == 0 || h >= PHXN_MAX_BOS || !bos[h].isOccupied())
         return nullptr;
     return &bos[h];
 }
@@ -5638,6 +7231,10 @@ IOReturn IOAccelPhxNativeClient::clientMemoryForType(UInt32 type, IOOptionBits *
     if (!b) {
         IOLockUnlock(lock);
         return kIOReturnNotFound;
+    }
+    if (b->localVram || !b->md) {
+        IOLockUnlock(lock);
+        return kIOReturnUnsupported;
     }
     if (b->noCpu) {
         IOLockUnlock(lock);
@@ -5660,6 +7257,16 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
                                                 IOExternalMethodDispatch *, OSObject *, void *) {
     if (selector == PHXN_SEL_WAITSEQ)
         return doWaitSeq(a);
+    if (selector == PHXN_SEL_SCANOUT_BIND_SLOTS)
+        return doScanoutBindSlots(a);
+    if (selector == PHXN_SEL_SCANOUT_ACQUIRE)
+        return doScanoutAcquire(a);
+    if (selector == PHXN_SEL_SCANOUT_COMMIT)
+        return doScanoutCommit(a);
+    if (selector == PHXN_SEL_SCANOUT_ABORT)
+        return doScanoutAbort(a);
+    if (selector == PHXN_SEL_SUBMIT_SURF_DEPS)
+        return doSubmitSurfDeps(a);
     // Build 49: BO create/free/import take `lock` only around the BO table. Their memory work (allocating and zeroing
     // a buffer, wiring or unwiring a client's pages, freeing a large buffer) ran under it, 1-6 ms at a time, and every
     // other call of the same process queued behind it: WindowServer's frame submit waited for another of its threads'
@@ -5744,13 +7351,13 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.gc_version = owner->chipProfile()->gc_version;
     inf.ring_size_dw = 4096;
     inf.max_ibs = PHXN_MAX_IBS;
-    inf.vram_vis_total = gVisTotal;
-    inf.vram_vis_free = gVisTotal > visUsed ? gVisTotal - visUsed : 0ull;
-    inf.vram_hi_total = gHiTotal;
-    inf.vram_hi_free = gHiTotal > hiUsed ? gHiTotal - hiUsed : 0ull;
-    inf.gtt_cap = gGttCap;
+    inf.vram_vis_total = kVisTotal;
+    inf.vram_vis_free = kVisTotal - visUsed;
+    inf.vram_hi_total = kHiTotal;
+    inf.vram_hi_free = kHiTotal - hiUsed;
+    inf.gtt_cap = kGttCap;
     inf.gtt_used = gttUsed;
-    inf.gtt_max_bo = gGttMaxBo;
+    inf.gtt_max_bo = kGttMaxBo;
     inf.seq_emitted = emitted;
     inf.seq_retired = owner->gpuReady() ? owner->gpuRetired() : emitted;
     inf.va_low_first = 0x10000;
@@ -5817,31 +7424,31 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
         const bool cpuReq = (f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) != 0;
         const bool noCpu = (f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 && !cpuReq;
         const bool wantNc = noCpu && !cpuReq && (__atomic_load_n(&gBoNcEnable, __ATOMIC_ACQUIRE) != 0);
-        if (noCpu && hiUsed <= gHiTotal && size <= gHiTotal - hiUsed) {
+        if (noCpu && hiUsed <= kHiTotal && size <= kHiTotal - hiUsed) {
             domain = 4;
             bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
             pool = &hiUsed;
             useNc = wantNc;
-        } else if (visUsed <= gVisTotal && size <= gVisTotal - visUsed) {
+        } else if (visUsed <= kVisTotal && size <= kVisTotal - visUsed) {
             domain = 4;
             useNc = wantNc;
             bits = useNc ? PHXN_PLACED_ZEROED : (PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED);
             pool = &visUsed;
-        } else if ((d & PHX_AMDGPU_GEM_DOMAIN_GTT) && size <= gGttMaxBo && gttUsed <= gGttCap && size <= gGttCap - gttUsed) {
+        } else if ((d & PHX_AMDGPU_GEM_DOMAIN_GTT) && size <= kGttMaxBo && gttUsed <= kGttCap && size <= kGttCap - gttUsed) {
             domain = 2;
             bits = PHXN_PLACED_ZEROED;
             pool = &gttUsed;
         } else {
             const uint64_t used = visUsed + hiUsed;
             IOLockUnlock(lock);
-            afFail(kAfVram, size, used, gVisTotal + gHiTotal, (int)f);
+            afFail(kAfVram, size, used, kVisTotal + kHiTotal, (int)f);
             return kIOReturnNoMemory;
         }
     } else {
-        if (size > gGttMaxBo || gttUsed > gGttCap || size > gGttCap - gttUsed) {
+        if (size > kGttMaxBo || gttUsed > kGttCap || size > kGttCap - gttUsed) {
             const uint64_t used = gttUsed;
             IOLockUnlock(lock);
-            afFail(kAfGtt, size, used, gGttCap, 0);
+            afFail(kAfGtt, size, used, kGttCap, 0);
             return kIOReturnNoMemory;
         }
         domain = 2;
@@ -5898,7 +7505,8 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     }
     afPeak(5, boHandle);
     afPeak(pool == &visUsed ? 0 : pool == &hiUsed ? 1 : 2, *pool);
-    bos[boHandle] = Bo{md, size, domain, bits, useNc ? nullptr : bufPtr, false, false, useNc, 0};
+    bos[boHandle] = Bo{md, size, domain, bits, useNc ? nullptr : bufPtr, false, false, useNc, 0,
+                       false, 0ull, PHX_SCANOUT_DIRECT_SLOT_INVALID};
     if (useNc) {
         OSAddAtomic64(1, &gBoNcAllocs);
         OSAddAtomic64(1, &gBoNcLive);
@@ -5989,7 +7597,8 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     }
     if (stale)
         OSIncrementAtomic(&gBoFreeStale);
-    if (b->host)
+    if (b->localVram) {
+    } else if (b->host)
         hostUsed -= b->size;
     else if (b->domain == 2)
         gttUsed -= b->size;
@@ -6007,13 +7616,15 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
 }
 
 void IOAccelPhxNativeClient::boRelease(Bo &b) {
-    if (b.noCpu) {
+    if (b.noCpu && !b.localVram) {
         OSAddAtomic64(-1, &gBoNcLive);
         OSAddAtomic64(-static_cast<SInt64>(b.size), &gBoNcBytes);
     }
-    if (b.host)
-        b.md->complete();
-    b.md->release();
+    if (b.md) {
+        if (b.host)
+            b.md->complete();
+        b.md->release();
+    }
     b = Bo{};
 }
 
@@ -6028,13 +7639,46 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     const uint64_t va = a->scalarInput[0], size = a->scalarInput[1];
     if (!va || !size || (va & 4095) || (size & 4095) || a->scalarInput[2] || a->scalarInput[3] || !task)
         return kIOReturnBadArgument;
+    uint32_t directSlot = PHX_SCANOUT_DIRECT_SLOT_INVALID;
+    uint64_t directPhys = 0ull;
+    if (owner && owner->matchDirectSlot(task, proc_selfpid(), va, size, &directSlot, &directPhys)) {
+        IOLockLock(lock);
+        const uint32_t boHandle = allocBoHandle();
+        if (boHandle == 0) {
+            IOLockUnlock(lock);
+            afFail(kAfBoSlots, size, 0, 0, 1);
+            return kIOReturnNoResources;
+        }
+        afPeak(5, boHandle);
+        Bo localBo{};
+        localBo.md = nullptr;
+        localBo.size = size;
+        localBo.domain = PHX_AMDGPU_GEM_DOMAIN_VRAM;
+        localBo.bits = 0;
+        localBo.kva = nullptr;
+        localBo.host = false;
+        localBo.ro = false;
+        localBo.noCpu = true;
+        localBo.vaBusy = 0;
+        localBo.localVram = true;
+        localBo.localPhys = directPhys;
+        localBo.localSlot = directSlot;
+        bos[boHandle] = localBo;
+        hasLocalVramBo = true;
+        IOLockUnlock(lock);
+        a->scalarOutput[0] = boHandle;
+        a->scalarOutput[1] = size;
+        a->scalarOutput[2] = 0;
+        a->scalarOutput[3] = 0;
+        return kIOReturnSuccess;
+    }
     // Build 49: called without `lock`; the cap is charged under it, the pages are wired outside it (prepare() faults
     // in and wires every page of the range), and the slot is taken under it again.
     IOLockLock(lock);
-    if (size > gHostMaxBo || hostUsed + size > gHostCap) {
+    if (size > kHostMaxBo || hostUsed + size > kHostCap) {
         const uint64_t used = hostUsed;
         IOLockUnlock(lock);
-        afFail(kAfHostCap, size, used, gHostCap, 0);
+        afFail(kAfHostCap, size, used, kHostCap, 0);
         return kIOReturnNoMemory;
     }
     hostUsed += size;
@@ -6066,7 +7710,7 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
         hostUsed -= size;
         const uint64_t used = hostUsed;
         IOLockUnlock(lock);
-        afFail(kAfHostPrep, size, used, gHostCap, r);
+        afFail(kAfHostPrep, size, used, kHostCap, r);
         return r;
     }
     const uint32_t boHandle = allocBoHandle();
@@ -6080,7 +7724,8 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     }
     afPeak(5, boHandle);
     afPeak(3, hostUsed);
-    bos[boHandle] = Bo{md, size, 2, 0, nullptr, true, ro, false, 0};
+    bos[boHandle] = Bo{md, size, 2, 0, nullptr, true, ro, false, 0,
+                       false, 0ull, PHX_SCANOUT_DIRECT_SLOT_INVALID};
     IOLockUnlock(lock);
     a->scalarOutput[0] = boHandle;
     a->scalarOutput[1] = size;
@@ -6117,6 +7762,8 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         IOMemoryDescriptor *md = nullptr;
         bool ro = false;
         bool mapNoCpu = false;
+        bool mapLocalVram = false;
+        uint64_t mapLocalPhys = 0ull;
         IOLockLock(lock);
         for (;;) {
             if (closing) {
@@ -6128,7 +7775,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
                 IOLockUnlock(lock);
                 return kIOReturnNotFound;
             }
-            if (v->offset_in_bo + v->map_size > b->size) {
+            if (v->offset_in_bo > b->size || v->map_size > b->size - v->offset_in_bo) {
                 IOLockUnlock(lock);
                 return kIOReturnBadArgument;
             }
@@ -6183,21 +7830,29 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
             if (freei + 1 > mapHi)
                 mapHi = freei + 1;
             curVmid = vmid;
-            md = b->md;
-            ro = b->ro;
-            const bool reqUc = ((v->flags & (0xfu << 5)) == (4u << 5));
-            mapNoCpu = b->noCpu && (__atomic_load_n(&gBoNcEnable, __ATOMIC_ACQUIRE) != 0);
-            if (mapNoCpu && reqUc) {
-                mapNoCpu = false;
-                OSAddAtomic64(1, &gBoNcUcSkip);
+            mapLocalVram = b->localVram;
+            if (mapLocalVram) {
+                mapLocalPhys = b->localPhys;
+                md = nullptr;
+            } else {
+                md = b->md;
+                ro = b->ro;
+                const bool reqUc = ((v->flags & (0xfu << 5)) == (4u << 5));
+                mapNoCpu = b->noCpu && (__atomic_load_n(&gBoNcEnable, __ATOMIC_ACQUIRE) != 0);
+                if (mapNoCpu && reqUc) {
+                    mapNoCpu = false;
+                    OSAddAtomic64(1, &gBoNcUcSkip);
+                }
+                md->retain();
             }
-            md->retain();
             b->vaBusy++;
             gemVaActive++;
             IOLockUnlock(lock);
             break;
         }
-        const IOReturn r = owner->vmMap(curVmid, va, md, v->offset_in_bo, v->map_size, ro, mapNoCpu);
+        const IOReturn r = mapLocalVram
+                               ? owner->vmMapLocal(curVmid, va, mapLocalPhys + v->offset_in_bo, v->map_size)
+                               : owner->vmMap(curVmid, va, md, v->offset_in_bo, v->map_size, ro, mapNoCpu);
         IOLockLock(lock);
         if (r != kIOReturnSuccess) {
             afFail(kAfVmMap, v->map_size, 0, 0, r);
@@ -6212,7 +7867,8 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
             b2->vaBusy--;
         IOLockWakeup(lock, &vaDoneEvent, false);
         IOLockUnlock(lock);
-        md->release();
+        if (md)
+            md->release();
         if (r == kIOReturnSuccess) {
             uint64_t ns = 0;
             absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -6319,13 +7975,67 @@ IOReturn IOAccelPhxNativeClient::doCtx(IOExternalMethodArguments *a) {
     return kIOReturnSuccess;
 }
 
+IOReturn IOAccelPhxNativeClient::doScanoutBindSlots(IOExternalMethodArguments *a) {
+    if (!shape(a, 0, 0, sizeof(phxn_scanout_bind_in), sizeof(phxn_scanout_bind_out)) || !owner)
+        return kIOReturnBadArgument;
+    const phxn_scanout_bind_in *inReq = static_cast<const phxn_scanout_bind_in *>(a->structureInput);
+    phxn_scanout_bind_out outResp{};
+    const IOReturn ret = owner->directBindSlots(task, proc_selfpid(), privileged, this, inReq, &outResp);
+    if (ret == kIOReturnSuccess)
+        bcopy(&outResp, a->structureOutput, sizeof(outResp));
+    return ret;
+}
+
+IOReturn IOAccelPhxNativeClient::doScanoutAcquire(IOExternalMethodArguments *a) {
+    if (!shape(a, 0, 0, sizeof(phxn_scanout_acquire_in), sizeof(phxn_scanout_acquire_out)) || !owner)
+        return kIOReturnBadArgument;
+    const phxn_scanout_acquire_in *inReq = static_cast<const phxn_scanout_acquire_in *>(a->structureInput);
+    phxn_scanout_acquire_out outResp{};
+    const IOReturn ret = owner->directAcquire(task, proc_selfpid(), inReq, &outResp);
+    if (ret == kIOReturnSuccess)
+        bcopy(&outResp, a->structureOutput, sizeof(outResp));
+    return ret;
+}
+
+IOReturn IOAccelPhxNativeClient::doScanoutCommit(IOExternalMethodArguments *a) {
+    if (!shape(a, 0, 0, sizeof(phxn_scanout_commit_in), sizeof(phxn_scanout_commit_out)) || !owner)
+        return kIOReturnBadArgument;
+    const phxn_scanout_commit_in *inReq = static_cast<const phxn_scanout_commit_in *>(a->structureInput);
+    phxn_scanout_commit_out outResp{};
+    const IOReturn ret = owner->directCommit(task, proc_selfpid(), inReq, &outResp);
+    if (ret == kIOReturnSuccess)
+        bcopy(&outResp, a->structureOutput, sizeof(outResp));
+    return ret;
+}
+
+IOReturn IOAccelPhxNativeClient::doScanoutAbort(IOExternalMethodArguments *a) {
+    if (!shape(a, 0, 0, sizeof(phxn_scanout_abort_in), 0) || !owner)
+        return kIOReturnBadArgument;
+    const phxn_scanout_abort_in *inReq = static_cast<const phxn_scanout_abort_in *>(a->structureInput);
+    return owner->directAbort(task, proc_selfpid(), inReq);
+}
+
+IOReturn IOAccelPhxNativeClient::doSubmitSurfDeps(IOExternalMethodArguments *a) {
+    if (!owner)
+        return kIOReturnBadArgument;
+    if (shape(a, 0, 2, 0, 0)) {
+        a->scalarOutput[0] = static_cast<uint64_t>(__atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE));
+        a->scalarOutput[1] = owner->gfxHiqReady() ? 1ull : 0ull;
+        return kIOReturnSuccess;
+    }
+    if (!shape(a, 0, 0, sizeof(phxn_submit_surf_deps_in), 0))
+        return kIOReturnBadArgument;
+    const phxn_submit_surf_deps_in *inReq = static_cast<const phxn_submit_surf_deps_in *>(a->structureInput);
+    return owner->recordPendingSurfDeps(proc_selfpid(), thread_tid(current_thread()), inReq);
+}
+
 uint32_t IOAccelPhxNativeClient::allocBoHandle() {
     uint32_t startHandle = freeBoHint;
     if (startHandle == 0 || startHandle >= PHXN_MAX_BOS)
         startHandle = 1;
     uint32_t probeHandle = startHandle;
     do {
-        if (!bos[probeHandle].md) {
+        if (!bos[probeHandle].isOccupied()) {
             uint32_t nextHandle = probeHandle + 1;
             if (nextHandle >= PHXN_MAX_BOS)
                 nextHandle = 1;
@@ -6454,17 +8164,33 @@ void IOAccelPhxNativeClient::captureIb(uint64_t va, uint32_t dw, uint32_t depth,
 }
 
 IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
-    if (a->scalarInputCount != 0 || a->scalarOutputCount != 1 || a->structureOutputSize != 0 ||
+    if (a->scalarInputCount != 0 || (a->scalarOutputCount != 1 && a->scalarOutputCount != 2) ||
+        a->structureOutputSize != 0 ||
         a->structureInputDescriptor || a->structureInputSize < 64 ||
-        a->structureInputSize > 32 + 32 * PHXN_MAX_IBS)
+        a->structureInputSize > 32 + 32 * PHXN_MAX_IBS + sizeof(phxn_direct_commit_piggyback))
         return kIOReturnBadArgument;
     const uint8_t *in = static_cast<const uint8_t *>(a->structureInput);
     phxn_cs_in h;
     bcopy(in, &h, sizeof(h));
-    if (h.abi != PHXN_ABI_VERSION || h.num_ibs < 1 || h.num_ibs > PHXN_MAX_IBS ||
-        a->structureInputSize != sizeof(h) + h.num_ibs * sizeof(phxn_cs_ib) || h.reserved != 0 ||
-        (h.flags & ~PHXN_CS_HAS_FENCE))
+    const bool hasDirectCommit = (h.flags & PHXN_CS_HAS_DIRECT_COMMIT) != 0u;
+    if (!hasDirectCommit && a->scalarOutputCount != 1)
         return kIOReturnBadArgument;
+    const size_t ibArrayEnd = sizeof(h) + static_cast<size_t>(h.num_ibs) * sizeof(phxn_cs_ib);
+    const size_t expectedInSize = ibArrayEnd + (hasDirectCommit ? sizeof(phxn_direct_commit_piggyback) : 0u);
+    if (h.abi != PHXN_ABI_VERSION || h.num_ibs < 1 || h.num_ibs > PHXN_MAX_IBS ||
+        a->structureInputSize != expectedInSize || h.reserved != 0 ||
+        (h.flags & ~(PHXN_CS_HAS_FENCE | PHXN_CS_HAS_DIRECT_COMMIT)))
+        return kIOReturnBadArgument;
+    phxn_direct_commit_piggyback piggy{};
+    if (hasDirectCommit) {
+        bcopy(in + ibArrayEnd, &piggy, sizeof(piggy));
+        if (piggy.abi_version != PHXN_DIRECT_COMMIT_PIGGYBACK_VER ||
+            piggy.flags != 0u ||
+            piggy.surface_id == 0u ||
+            piggy.slot_idx >= PHX_SCANOUT_DIRECT_SLOT_COUNT ||
+            piggy.lease_id == 0ull)
+            return kIOReturnBadArgument;
+    }
     if (h.ctx_id == 0 || h.ctx_id > PHXN_MAX_CTX || !ctx[h.ctx_id])
         return kIOReturnNotFound;
 
@@ -6493,6 +8219,8 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         if (!ibCovered(ib.va_start, ib.ib_bytes))
             return kIOReturnBadArgument;
     }
+    if (hasDirectCommit && ip0 == PHX_AMDGPU_HW_IP_VCN_ENC)
+        return kIOReturnBadArgument;
 
     Bo *fb = nullptr;
     if (h.flags & PHXN_CS_HAS_FENCE) {
@@ -6576,6 +8304,24 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
             pendFenceOffset = h.fence_offset;
             __atomic_store_n(&pendFenceSeq, seq, __ATOMIC_RELEASE);
         }
+        if (hasDirectCommit) {
+            phxn_scanout_commit_in commitReq{};
+            commitReq.abi_version = PHX_SCANOUT_DIRECT_ABI_VER;
+            commitReq.surface_id = piggy.surface_id;
+            commitReq.slot_idx = piggy.slot_idx;
+            commitReq.flags = 0u;
+            commitReq.lease_id = piggy.lease_id;
+            commitReq.gfx_seq = seq;
+            phxn_scanout_commit_out commitOut{};
+            const IOReturn commitRet = owner->directCommitWithSeq(task, proc_selfpid(), &commitReq, seq, &commitOut);
+            if (commitRet == kIOReturnSuccess)
+                OSAddAtomic64(1, &gScanoutDirectPiggybackCommits);
+            if (a->scalarOutputCount == 2) {
+                a->scalarOutput[1] = (commitRet == kIOReturnSuccess)
+                                         ? PHXN_CS_DC_OUT_COMMITTED
+                                         : (static_cast<uint64_t>(static_cast<uint32_t>(commitRet)) << PHXN_CS_DC_OUT_ERR_SHIFT);
+            }
+        }
         a->scalarOutput[0] = seq;
         return kIOReturnSuccess;
     }
@@ -6584,6 +8330,8 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     if (fb)
         bcopy(&seq, fb->kva + h.fence_offset, sizeof(seq));
     a->scalarOutput[0] = seq;
+    if (hasDirectCommit && a->scalarOutputCount == 2)
+        a->scalarOutput[1] = static_cast<uint64_t>(static_cast<uint32_t>(kIOReturnNotReady)) << PHXN_CS_DC_OUT_ERR_SHIFT;
     return kIOReturnSuccess;
 }
 
@@ -7033,9 +8781,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
 
 static constexpr uint64_t kPhxEramPhys = 0xFEEC2300ull;
 static constexpr uint32_t kPhxEramLen  = 0x100u;
-static constexpr uint32_t kPhxMaxCpus  = 64u;
-static bool gTongfangEcEnabled = false;
-static volatile uint32_t gPhxNominalP0Mhz = 2000u;
+static constexpr uint32_t kPhxMaxCpus  = 32u;
 static_assert(kIOACPIMessageDeviceNotification == 0xe0028010u, "IOACPITypes.h kIOACPIMessageDeviceNotification");
 
 struct PhxCpuCoreTelemetry {
@@ -7151,7 +8897,11 @@ static uint32_t phxCppcEppNow(void) {
         };
         const int activeTier = phxDvfsActiveTier();
         const int ecMode = phxDvfsEffectiveMode();
-        return kDvfsCppcEpp[activeTier][ecMode];
+        const uint32_t autoEpp = kDvfsCppcEpp[activeTier][ecMode];
+        const int boostEpp = __atomic_load_n(&gPhxCppcBoostEpp, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&gBoostActive, __ATOMIC_ACQUIRE) && boostEpp >= 0)
+            return static_cast<uint32_t>(boostEpp) & 0xFFu;
+        return autoEpp;
     }
     const int ecThm = gPhxEcThm;
     if (ecThm == 2) return 0x00u;
@@ -7225,7 +8975,7 @@ static IOReturn phxAcadEvalInt64(IOService *self, const char *objectName, uint64
 }
 
 static void phxInstallAcadHook(IOService *acad) {
-    if (!gTongfangEcEnabled || !acad || gAcadHooked)
+    if (!acad || gAcadHooked)
         return;
     void *const *origVptr = *reinterpret_cast<void *const *const *>(acad);
     if (!origVptr || origVptr == &gAcadCustomZtv[2])
@@ -7253,10 +9003,11 @@ static void phxRemoveAcadHook(void) {
 // build 56: the firmware's AC/DC notice to the SMU. BIOS \_SB.ACAD._PSR calls \_SB.ALIB(1, {3, 0, ACST}); A026 -> A011
 // sends SMU message 0x11 ("max performance", ACST 0 = AC) or 0x12 ("power saving", ACST 1 = DC). Since build 54 the
 // hook above answers _PSR from the EC and that AML never runs, so nothing has told the SMU which one it is.
-// Manual only for now (sudo sysctl debug.phxalib=0|1); the call runs on its own thread, the AML may wait on the SMU.
+// build 86: auto-dispatches \_SB.ALIB(1) on boot/wake/AC-DC edge via gAlibCall when debug.phxalib_auto=1 (default).
 static thread_call_t gAlibCall;
 static volatile SInt32 gAlibWant = -1;
 static uint32_t gAlibCalls;
+static PhxAlibAutoFsm gAlibAutoFsm;
 
 static const char *phxAcpiObjDesc(OSObject *o, char *buf, size_t len) {
     if (!o) { snprintf(buf, len, "none"); return buf; }
@@ -7273,17 +9024,15 @@ static const char *phxAcpiObjDesc(OSObject *o, char *buf, size_t len) {
 // 1 = balanced 15/30/25 W). The EC query never reaches macOS, so the SMU keeps whatever the firmware set at boot.
 static IOACPIPlatformDevice *phxAsAcpi(IORegistryEntry *e);
 static IOService *phxFindAcpiHid(const char *hid);
-static void phxThmmCall(uint32_t mode) {
-    if (!gTongfangEcEnabled) {
-        snprintf(gAlibStatus, sizeof(gAlibStatus), "THMM(%u) disabled (requires -phxtongfangec)", mode);
-        return;
-    }
+static IOReturn phxThmmCall(uint32_t mode, uint64_t *usOut, bool *noDevOut) {
+    *usOut = 0ull;
+    *noDevOut = false;
     IOService *ec = phxFindAcpiHid("PNP0C09");
     IOACPIPlatformDevice *acpi = ec ? phxAsAcpi(ec) : nullptr;
     if (!acpi) {
-        snprintf(gAlibStatus, sizeof(gAlibStatus), "THMM(%u) not run: no PNP0C09 IOACPIPlatformDevice", mode);
+        *noDevOut = true;
         OSSafeReleaseNULL(ec);
-        return;
+        return kIOReturnNotFound;
     }
     OSNumber *arg = OSNumber::withNumber(static_cast<unsigned long long>(mode), 32);
     IOReturn rc = kIOReturnNoMemory;
@@ -7297,10 +9046,8 @@ static void phxThmmCall(uint32_t mode) {
     OSSafeReleaseNULL(result);
     OSSafeReleaseNULL(arg);
     ec->release();
-    gAlibCalls++;
-    snprintf(gAlibStatus, sizeof(gAlibStatus), "call %u: EC0.THMM(%u) (%s) -> 0x%x in %llu us", gAlibCalls, mode,
-             mode == 2 ? "performance 28/45/35 W" : "balanced 15/30/25 W", rc, ns / 1000ull);
-    IOLog("PhxBringup: build 58 %s\n", gAlibStatus);
+    *usOut = ns / 1000ull;
+    return rc;
 }
 
 // metaCast by name: OSDynamicCast(IOACPIPlatformDevice) would import IOACPIFamily's metaClass, a library this kext does not list
@@ -7309,64 +9056,124 @@ static IOACPIPlatformDevice *phxAsAcpi(IORegistryEntry *e) {
 }
 
 static void phxAlibEntry(thread_call_param_t, thread_call_param_t) {
-    const int v = gAlibWant;
-    if (v < 0 || v > 5)
-        return;
-    if (v >= 4) { phxThmmCall(v == 4 ? 2 : 1); return; }
+    PhxAlibDispatch req{};
     IOService *dev = nullptr;
     if (gPowerLock) IOLockLock(gPowerLock);
-    if (gPowerRunning && gAcadService) { dev = gAcadService; dev->retain(); }
-    if (gPowerLock) IOLockUnlock(gPowerLock);
-    if (!dev) {
-        snprintf(gAlibStatus, sizeof(gAlibStatus), "mode %d not run: no ACPI0003 device yet", v);
-        return;
-    }
-    IOACPIPlatformDevice *target = nullptr;
-    const char *what = "?";
-    if (v >= 2) {
-        target = phxAsAcpi(dev);
-        what = v == 2 ? "ACAD._PSR" : "ACAD._STA";
-    } else {
-        const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
-        IORegistryEntry *par = plane ? dev->getParentEntry(plane) : nullptr;
-        target = phxAsAcpi(par);
-        what = "_SB.ALIB";
-        if (target) { const char *nm = target->getName(plane); if (!nm || nm[0] != '_' || nm[1] != 'S' || nm[2] != 'B' || nm[3] != '\0') target = nullptr; }
-    }
-    if (!target) {
-        snprintf(gAlibStatus, sizeof(gAlibStatus), "mode %d not run: no IOACPIPlatformDevice for %s", v, what);
-        dev->release();
-        return;
-    }
-    target->retain();
-    IOReturn rc = kIOReturnNoMemory;
-    OSObject *result = nullptr;
-    uint64_t t0 = mach_absolute_time(), ns = 0;
-    if (v >= 2) {
-        rc = target->evaluateObject(v == 2 ? "_PSR" : "_STA", &result, nullptr, 0, 0);
-    } else {
-        const uint8_t arg[3] = { 0x03, 0x00, static_cast<uint8_t>(v) };
-        OSNumber *fn = OSNumber::withNumber(1ull, 32);
-        OSData *buf = OSData::withBytes(arg, sizeof(arg));
-        if (fn && buf) {
-            OSObject *params[2] = { fn, buf };
-            rc = target->evaluateObject("ALIB", &result, params, 2, 0);
+    const bool active = (gPowerRunning != 0 && gPowerPaused == 0);
+    req = gAlibAutoFsm.beginDispatch(active);
+    if (req.run) {
+        gAlibWant = req.mode;
+        if (req.mode < 4 && gAcadService) {
+            dev = gAcadService;
+            dev->retain();
         }
-        OSSafeReleaseNULL(fn);
-        OSSafeReleaseNULL(buf);
     }
-    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    if (gPowerLock) IOLockUnlock(gPowerLock);
+    if (!req.run)
+        return;
+
+    const int v = req.mode;
+    IOReturn rc = kIOReturnNoMemory;
+    uint64_t elapsedUs = 0ull;
+    bool ranAcpi = false;
+    bool noEcDev = false;
+    bool noAcadDev = false;
+    bool noTargetDev = false;
+    const char *what = "?";
     char rb[48];
-    phxAcpiObjDesc(result, rb, sizeof(rb));
-    OSSafeReleaseNULL(result);
-    target->release();
-    dev->release();
-    gAlibCalls++;
-    static const char *const kWhy[4] = { "AC, SMU 0x11 max performance", "DC, SMU 0x12 power saving",
-                                         "firmware _PSR, sends ALIB(1) itself on a change", "probe" };
-    snprintf(gAlibStatus, sizeof(gAlibStatus), "call %u: mode %d (%s) %s -> 0x%x result %s in %llu us", gAlibCalls, v,
-             kWhy[v], what, rc, rb, ns / 1000ull);
-    IOLog("PhxBringup: build 58 %s\n", gAlibStatus);
+    snprintf(rb, sizeof(rb), "none");
+
+    if (v >= 4) {
+        rc = phxThmmCall(v == 4 ? 2u : 1u, &elapsedUs, &noEcDev);
+        ranAcpi = !noEcDev;
+    } else if (!dev) {
+        noAcadDev = true;
+    } else {
+        IOACPIPlatformDevice *target = nullptr;
+        if (v >= 2) {
+            target = phxAsAcpi(dev);
+            what = v == 2 ? "ACAD._PSR" : "ACAD._STA";
+        } else {
+            const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+            IORegistryEntry *par = plane ? dev->getParentEntry(plane) : nullptr;
+            target = phxAsAcpi(par);
+            what = "_SB.ALIB";
+            if (target) {
+                const char *nm = target->getName(plane);
+                if (!nm || nm[0] != '_' || nm[1] != 'S' || nm[2] != 'B' || nm[3] != '\0')
+                    target = nullptr;
+            }
+        }
+        if (!target) {
+            noTargetDev = true;
+        } else {
+            target->retain();
+            OSObject *result = nullptr;
+            uint64_t t0 = mach_absolute_time(), ns = 0;
+            if (v >= 2) {
+                rc = target->evaluateObject(v == 2 ? "_PSR" : "_STA", &result, nullptr, 0, 0);
+            } else {
+                const uint8_t arg[3] = { 0x03, 0x00, static_cast<uint8_t>(v) };
+                OSNumber *fn = OSNumber::withNumber(1ull, 32);
+                OSData *buf = OSData::withBytes(arg, sizeof(arg));
+                if (fn && buf) {
+                    OSObject *params[2] = { fn, buf };
+                    rc = target->evaluateObject("ALIB", &result, params, 2, 0);
+                }
+                OSSafeReleaseNULL(fn);
+                OSSafeReleaseNULL(buf);
+            }
+            absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+            elapsedUs = ns / 1000ull;
+            phxAcpiObjDesc(result, rb, sizeof(rb));
+            OSSafeReleaseNULL(result);
+            target->release();
+            ranAcpi = true;
+        }
+        dev->release();
+    }
+
+    uint64_t nowNs = 0ull;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const bool succeeded = ranAcpi && (rc == kIOReturnSuccess);
+    char logSnap[sizeof(gAlibStatus)];
+    logSnap[0] = '\0';
+
+    if (gPowerLock) IOLockLock(gPowerLock);
+    const bool stillActive = (gPowerRunning != 0 && gPowerPaused == 0 && gAlibCall != nullptr);
+    const bool reenter = gAlibAutoFsm.completeDispatch(req, succeeded, stillActive, nowNs);
+    const uint32_t autoCnt = gAlibAutoFsm.autoTriggerCount;
+    const int syncedAc = static_cast<int>(gAlibAutoFsm.lastSyncedAc);
+    const char *srcTag = req.isAuto ? "auto" : "manual";
+    if (noEcDev) {
+        snprintf(gAlibStatus, sizeof(gAlibStatus), "THMM(%u) not run (auto=%u %s synced_ac=%d): no PNP0C09 IOACPIPlatformDevice",
+                 v == 4 ? 2u : 1u, autoCnt, srcTag, syncedAc);
+    } else if (noAcadDev) {
+        snprintf(gAlibStatus, sizeof(gAlibStatus), "mode %d not run (auto=%u %s synced_ac=%d): no ACPI0003 device yet",
+                 v, autoCnt, srcTag, syncedAc);
+    } else if (noTargetDev) {
+        snprintf(gAlibStatus, sizeof(gAlibStatus), "mode %d not run (auto=%u %s synced_ac=%d): no IOACPIPlatformDevice for %s",
+                 v, autoCnt, srcTag, syncedAc, what);
+    } else if (v >= 4) {
+        gAlibCalls++;
+        const uint32_t thmmMode = (v == 4) ? 2u : 1u;
+        snprintf(gAlibStatus, sizeof(gAlibStatus), "call %u (auto=%u %s synced_ac=%d): EC0.THMM(%u) (%s) -> 0x%x in %llu us",
+                 gAlibCalls, autoCnt, srcTag, syncedAc, thmmMode,
+                 thmmMode == 2u ? "performance 28/45/35 W" : "balanced 15/30/25 W", rc, elapsedUs);
+    } else {
+        gAlibCalls++;
+        static const char *const kWhy[4] = { "AC, SMU 0x11 max performance", "DC, SMU 0x12 power saving",
+                                             "firmware _PSR, sends ALIB(1) itself on a change", "probe" };
+        snprintf(gAlibStatus, sizeof(gAlibStatus), "call %u (auto=%u %s synced_ac=%d): mode %d (%s) %s -> 0x%x result %s in %llu us",
+                 gAlibCalls, autoCnt, srcTag, syncedAc, v, kWhy[v], what, rc, rb, elapsedUs);
+    }
+    memcpy(logSnap, gAlibStatus, sizeof(logSnap));
+    logSnap[sizeof(logSnap) - 1] = '\0';
+    if (reenter)
+        thread_call_enter(gAlibCall);
+    if (gPowerLock) IOLockUnlock(gPowerLock);
+    if (ranAcpi)
+        IOLog("PhxBringup: build %u %s\n", PHX_KEXT_BUILD, logSnap);
 }
 
 // build 58: the SMU PM table, the way RyzenAdj reads it on Strix Point: PSMU 0x6 table version, 0x66 its DRAM address
@@ -7469,8 +9276,8 @@ static int phxsmu_features_sysctl SYSCTL_HANDLER_ARGS {
     return SYSCTL_OUT(req, &v, sizeof(v));
 }
 
-// build 60: GFX clock governor. The PMFW's own GFX DPM sees the command processor's fetcher as always busy (CPF_BUSY and
-// GUI_ACTIVE stay 1 on an idle desktop, optimization96), so it runs the GFX at 2900 MHz / ~17 W and the APU at its power
+// GFX clock governor. Earlier bring-up left the command processor's fetcher reporting busy (CPF_BUSY and
+// GUI_ACTIVE stuck at 1 on an idle desktop), so PMFW ran GFX at 2900 MHz / ~17 W and the APU at its power
 // limit. Until that is fixed at the bring-up, the cap follows the real load: every tick samples whether a GFX or compute
 // submission is still running (its fence not yet signalled); the share of busy ticks over the last ten picks the cap.
 // Up fast (8/10 busy: top; 5/10: two steps, then a 30 ms hold), down slowly (one step after 300 ms at 2/10 or less).
@@ -7480,7 +9287,7 @@ static thread_call_t gGovCall;
 static IOLock *gGovLock;
 static volatile UInt32 gGovRunning;
 static volatile UInt32 gGovPaused;
-static int gGovOn = 0;   // build 61: off by default; optimization97 fixed the always-busy CPF, so the PMFW DPM works
+static int gGovOn = 0;   // off by default; fixed always-busy CPF allows native PMFW DPM to work
 static int gGovLevel = -1;
 static uint32_t gGovHist, gGovLow, gGovHold, gGovIdle, gGovTicks;
 static uint64_t gGovSamples, gGovBusy, gGovChanges, gGovFails, gGovAtLevel[6];
@@ -8060,6 +9867,34 @@ static int phx_wb_fence_status_sysctl SYSCTL_HANDLER_ARGS {
     return SYSCTL_OUT(req, fallbackMsg, sizeof(fallbackMsg));
 }
 
+static int phx_gfx_hiq_sysctl SYSCTL_HANDLER_ARGS {
+    int reqVal = __atomic_load_n(&gGfxHiq, __ATOMIC_ACQUIRE);
+    const int sysctlErr = sysctl_handle_int(oidp, &reqVal, 0, req);
+    if (sysctlErr || !req->newptr)
+        return sysctlErr;
+    if (reqVal < 0 || reqVal > 2)
+        return EINVAL;
+    __atomic_store_n(&gGfxHiq, reqVal, __ATOMIC_RELEASE);
+    if (PhxBringup *bringup = gBringup) {
+        bringup->setProperty("phx-gfx-hiq", static_cast<uint64_t>(reqVal), 32);
+        if (reqVal == 0)
+            bringup->applyWbFencePolicy();
+    }
+    return 0;
+}
+
+static int phx_gfx_hiq_ready_sysctl SYSCTL_HANDLER_ARGS {
+    int readyVal = (gBringup && gBringup->gfxHiqReady()) ? 1 : 0;
+    return sysctl_handle_int(oidp, &readyVal, 0, req);
+}
+
+static int phx_gfx_hiq_status_sysctl SYSCTL_HANDLER_ARGS {
+    if (PhxBringup *bringup = gBringup)
+        return bringup->gfxHiqStatusDump(req);
+    const char fallbackMsg[] = "offline";
+    return SYSCTL_OUT(req, fallbackMsg, sizeof(fallbackMsg));
+}
+
 static int phx_vbl_gate_us_sysctl SYSCTL_HANDLER_ARGS {
     int reqVal = __atomic_load_n(&gVblGateUs, __ATOMIC_ACQUIRE);
     const int sysctlErr = sysctl_handle_int(oidp, &reqVal, 0, req);
@@ -8082,6 +9917,29 @@ static int phx_bg_hard_ms_sysctl SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int phx_bg_pace_v2_sysctl SYSCTL_HANDLER_ARGS {
+    const int prevVal = __atomic_load_n(&gBgPaceV2, __ATOMIC_ACQUIRE);
+    int reqVal = prevVal;
+    const int sysctlErr = sysctl_handle_int(oidp, &reqVal, 0, req);
+    if (sysctlErr || !req->newptr)
+        return sysctlErr;
+    if (reqVal < 0 || reqVal > 1)
+        return EINVAL;
+    if (reqVal == 1 && prevVal == 0) {
+        if (PhxBringup *bringup = gBringup)
+            bringup->resetBgPaceState();
+    }
+    __atomic_store_n(&gBgPaceV2, reqVal, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int phx_bg_pace_status_sysctl SYSCTL_HANDLER_ARGS {
+    if (PhxBringup *bringup = gBringup)
+        return bringup->bgPaceStatusDump(req);
+    const char fallbackMsg[] = "offline";
+    return SYSCTL_OUT(req, fallbackMsg, sizeof(fallbackMsg));
+}
+
 static int phxalib_sysctl SYSCTL_HANDLER_ARGS {
     int val = gAlibWant;
     int err = sysctl_handle_int(oidp, &val, 0, req);
@@ -8098,8 +9956,26 @@ static int phxalib_sysctl SYSCTL_HANDLER_ARGS {
         return ENXIO;
     }
     gAlibWant = val;
-    thread_call_enter(gAlibCall);
+    if (gAlibAutoFsm.queueManual(val))
+        thread_call_enter(gAlibCall);
     IOLockUnlock(powerLock);
+    return 0;
+}
+
+static int phxalib_auto_sysctl SYSCTL_HANDLER_ARGS {
+    int val = static_cast<int>(__atomic_load_n(&gAlibAuto, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val != 0 && val != 1)
+        return EINVAL;
+    __atomic_store_n(&gAlibAuto, val, __ATOMIC_RELEASE);
+    IOLock *powerLock = gPowerLock;
+    if (powerLock) {
+        IOLockLock(powerLock);
+        gAlibAutoFsm.onAutoToggle(val != 0);
+        IOLockUnlock(powerLock);
+    }
     return 0;
 }
 
@@ -8119,61 +9995,6 @@ static inline uint64_t phxRdtsc(void) {
     uint32_t lo = 0, hi = 0;
     __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
     return (static_cast<uint64_t>(hi) << 32) | lo;
-}
-
-static uint32_t phxReadCpuFamily(void) {
-    uint32_t eaxVal = 1u;
-    uint32_t ebxVal = 0u;
-    uint32_t ecxVal = 0u;
-    uint32_t edxVal = 0u;
-    __asm__ __volatile__("cpuid" : "+a"(eaxVal), "=b"(ebxVal), "+c"(ecxVal), "=d"(edxVal));
-    const uint32_t baseFamily = (eaxVal >> 8) & 0xFu;
-    const uint32_t extFamily = (eaxVal >> 20) & 0xFFu;
-    return (baseFamily == 0xFu) ? (baseFamily + extFamily) : baseFamily;
-}
-
-static uint32_t phxDecodePstateMhz(uint32_t cpuFamily, uint64_t pstateVal) {
-    uint32_t decodedMhz = 0u;
-    if (cpuFamily >= 0x1Au) {
-        const uint32_t cpuFid = static_cast<uint32_t>(pstateVal & 0xFFFu);
-        if (cpuFid > 0x0Fu)
-            decodedMhz = cpuFid * 5u;
-    } else if (cpuFamily >= 0x17u) {
-        const uint32_t cpuFid = static_cast<uint32_t>(pstateVal & 0xFFu);
-        const uint32_t cpuDfs = static_cast<uint32_t>((pstateVal >> 8) & 0x3Fu);
-        if (cpuFid > 0x0Fu && cpuDfs > 0u)
-            decodedMhz = (cpuFid * 200u) / cpuDfs;
-    }
-    return decodedMhz;
-}
-
-static uint32_t phxDetectNominalP0Mhz(uint32_t cpuFamily) {
-    const uint64_t p0Def = phxRdmsr(0xC0010064u);
-    uint32_t nominalMhz = 0u;
-    if (p0Def & (1ull << 63))
-        nominalMhz = phxDecodePstateMhz(cpuFamily, p0Def);
-    if (nominalMhz < 400u || nominalMhz > 6500u)
-        nominalMhz = 2000u;
-    return nominalMhz;
-}
-
-static uint32_t phxDetectLogicalCpuCount(void) {
-    uint32_t maxExt = 0x80000000u;
-    uint32_t ebxVal = 0u;
-    uint32_t ecxVal = 0u;
-    uint32_t edxVal = 0u;
-    __asm__ __volatile__("cpuid" : "+a"(maxExt), "=b"(ebxVal), "=c"(ecxVal), "=d"(edxVal));
-    if (maxExt >= 0x80000008u) {
-        uint32_t eaxLeaf = 0x80000008u;
-        ebxVal = 0u;
-        ecxVal = 0u;
-        edxVal = 0u;
-        __asm__ __volatile__("cpuid" : "+a"(eaxLeaf), "=b"(ebxVal), "=c"(ecxVal), "=d"(edxVal));
-        const uint32_t logicalCount = (ecxVal & 0xFFu) + 1u;
-        if (logicalCount > 0u && logicalCount <= kPhxMaxCpus)
-            return logicalCount;
-    }
-    return 1u;
 }
 
 struct PhxRendezvousArg {
@@ -8204,10 +10025,6 @@ static void phxCpuRendezvousCb(void *opaque) {
         __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
         c.apicId = ebx >> 24;
     }
-    const uint32_t cpuFamily = phxReadCpuFamily();
-    const uint32_t nominalMhz = phxDetectNominalP0Mhz(cpuFamily);
-    if (cid == 0)
-        __atomic_store_n(&gPhxNominalP0Mhz, nominalMhz, __ATOMIC_RELEASE);
 
     const uint64_t cap1  = phxRdmsr(0xC00102B0u);
     const uint64_t mperf = phxRdmsr(0x000000E7u);
@@ -8227,7 +10044,7 @@ static void phxCpuRendezvousCb(void *opaque) {
             if (mhz < 0) {
                 des = 0u;
             } else if (mhz > 0) {
-                des = (static_cast<uint32_t>(mhz) * nomP + (nominalMhz / 2u)) / nominalMhz;
+                des = (static_cast<uint32_t>(mhz) * nomP + 1000u) / 2000u;
                 if (des < lnlP) des = lnlP;
                 if (des > hiP) des = hiP;
             }
@@ -8262,7 +10079,7 @@ static void phxCpuRendezvousCb(void *opaque) {
     c.nominalPerf = static_cast<uint8_t>((cap1 >> 16) & 0xFFu);
     c.highestPerf = static_cast<uint8_t>((cap1 >> 24) & 0xFFu);
     c.pstat       = pstat;
-    c.fidMhz      = phxDecodePstateMhz(cpuFamily, pstat);
+    c.fidMhz      = static_cast<uint32_t>((pstat & 0xFFFu) * 5u);
 
     const uint64_t dm = mperf - c.prevMperf;
     const uint64_t da = aperf - c.prevAperf;
@@ -8271,12 +10088,13 @@ static void phxCpuRendezvousCb(void *opaque) {
         uint64_t permil = (dm * 1000ull) / dt;
         if (permil > 1000ull) permil = 1000ull;
         c.c0Permil = static_cast<uint32_t>(permil);
-        uint64_t eff = (da * static_cast<uint64_t>(nominalMhz)) / dt;
+        uint64_t eff = (da * 2000ull) / dt;
         if (eff > 6500ull) eff = 6500ull;
         c.effMhz = static_cast<uint32_t>(eff);
     }
     if (c.prevMperf != 0 && dm > 1000ull) {
-        uint64_t mhz = (da * static_cast<uint64_t>(nominalMhz)) / dm;
+        // Nominal P0 clock on Ryzen AI 9 H 365 is 2000 MHz
+        uint64_t mhz = (da * 2000ull) / dm;
         if (mhz > 6500ull) mhz = 6500ull;
         c.aperfMhz = static_cast<uint32_t>(mhz);
         if (c.aperfMhz > c.peakMhz)
@@ -8284,7 +10102,7 @@ static void phxCpuRendezvousCb(void *opaque) {
         if (c.aperfMhz >= 200u && (c.minMhz == 0 || c.aperfMhz < c.minMhz))
             c.minMhz = c.aperfMhz;
     } else if (c.aperfMhz == 0) {
-        c.aperfMhz = c.fidMhz ? c.fidMhz : nominalMhz;
+        c.aperfMhz = c.fidMhz ? c.fidMhz : 2000u;
     }
     c.prevMperf = mperf;
     c.prevAperf = aperf;
@@ -8479,10 +10297,9 @@ static bool phxBoostExpireCheckLocked(void) {
 }
 
 static void phxPollEcAndNotify(bool forceNotify, bool forceRdv = false) {
-    if (!gTongfangEcEnabled || !gEramPtr) {
+    if (!gEramPtr) {
         if (phxBoostExpireCheckLocked())
             phxBoostScheduleLocked();
-        phxCpuSampleAndApply(gPhxCpuMode >= 1, false, forceRdv);
         return;
     }
     if (!gAcadService) gAcadService = phxFindAcpiHid("ACPI0003");
@@ -8518,6 +10335,14 @@ static void phxPollEcAndNotify(bool forceNotify, bool forceRdv = false) {
             gLcbtService->messageClients(kIOACPIMessageDeviceNotification, reinterpret_cast<void *>(0x80));
         }
         gAcpiNotifiesSent++;
+    }
+
+    uint64_t alibNowNs = 0ull;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &alibNowNs);
+    const bool alibAutoOn = (__atomic_load_n(&gAlibAuto, __ATOMIC_ACQUIRE) != 0);
+    const bool alibPowerActive = (gPowerRunning != 0 && gPowerPaused == 0 && gAlibCall != nullptr);
+    if (gAlibAutoFsm.onSampleAc(acin, alibAutoOn, alibPowerActive, gAcadService != nullptr, alibNowNs)) {
+        thread_call_enter(gAlibCall);
     }
 
     if (phxBoostExpireCheckLocked())
@@ -8703,6 +10528,7 @@ static void phxDvfsPollEntry(thread_call_param_t, thread_call_param_t) {
     if (!gPowerRunning || gPowerPaused || dvfsAuto == 0 || !gpuAvail) {
         if (__atomic_exchange_n(&gDvfsTier3Active, 0, __ATOMIC_ACQ_REL) != 0)
             stateChanged = true;
+        __atomic_store_n(&gBgPaceFastGameBypass, 0, __ATOMIC_RELEASE);
         gDvfsNonWsBusyMask = 0u;
         gDvfsNonWsDomMask = 0u;
         gDvfsNonWsRunTicks = 0u;
@@ -8721,6 +10547,12 @@ static void phxDvfsPollEntry(thread_call_param_t, thread_call_param_t) {
     const bool nonWsTickBusy = computeNonWsBusy || (nonWsBusyNow && (!wsBusyNow || deltaNonWsDw >= deltaWsDw));
     const bool nonWsTickDom = computeNonWsBusy || (nonWsBusyNow && !wsBusyNow) ||
                               (deltaNonWsSub > 0 && (deltaNonWsDw > deltaWsDw || deltaNonWsSub > deltaWsSub));
+    const int curUiTierNow = __atomic_load_n(&gDvfsUiTier, __ATOMIC_ACQUIRE);
+    const SInt64 wsDwFloor = (deltaWsDw > 0) ? deltaWsDw : 1;
+    const bool fastGame = (curUiTierNow < 2) && (deltaNonWsSub >= 4) &&
+                          (deltaNonWsSub >= deltaWsSub) && (deltaNonWsDw > 40000) &&
+                          (deltaNonWsDw > 8 * wsDwFloor);
+    __atomic_store_n(&gBgPaceFastGameBypass, fastGame ? 1 : 0, __ATOMIC_RELEASE);
     gDvfsNonWsBusyMask = ((gDvfsNonWsBusyMask << 1u) | (nonWsTickBusy ? 1u : 0u)) & 0xFFFFFu;
     gDvfsNonWsDomMask = ((gDvfsNonWsDomMask << 1u) | (nonWsTickDom ? 1u : 0u)) & 0xFFFFFu;
     const uint32_t busyBits = static_cast<uint32_t>(__builtin_popcount(gDvfsNonWsBusyMask));
@@ -8763,6 +10595,7 @@ static void phxDvfsPollEntry(thread_call_param_t, thread_call_param_t) {
         gDvfsPollIdleTicks++;
     }
     if (nextTier3 == 0 && gDvfsPollIdleTicks >= 20u) {
+        __atomic_store_n(&gBgPaceFastGameBypass, 0, __ATOMIC_RELEASE);
         gDvfsNonWsBusyMask = 0u;
         gDvfsNonWsDomMask = 0u;
         gDvfsNonWsRunTicks = 0u;
@@ -8913,6 +10746,9 @@ static void phxPowerSetPaused(bool paused) {
                 thread_call_cancel(gDvfsPollCall);
             if (gPowerThreadCall)
                 thread_call_cancel(gPowerThreadCall);
+            if (gAlibCall)
+                thread_call_cancel(gAlibCall);
+            gAlibAutoFsm.onPause();
             phxDvfsRecordTierTransition();
             IOLockUnlock(gPowerLock);
         } else {
@@ -8961,6 +10797,7 @@ static void phxPowerSetPaused(bool paused) {
                 gPhxAppliedCppcOn = -1;
                 gPhxAppliedCppcEpp = 0xFFFFFFFFu;
                 gPhxCppcForceWrite = true;
+                gAlibAutoFsm.onWakeReset();
                 didResume = true;
                 if (gPowerRunning && gPowerThreadCall) {
                     uint64_t deadline = 0;
@@ -8976,6 +10813,7 @@ static void phxPowerSetPaused(bool paused) {
             gPhxAppliedCppcOn = -1;
             gPhxAppliedCppcEpp = 0xFFFFFFFFu;
             gPhxCppcForceWrite = true;
+            gAlibAutoFsm.onWakeReset();
         }
         if (gGfxMinLock) {
             IOLockLock(gGfxMinLock);
@@ -9016,18 +10854,14 @@ static void phxPowerStart(void) {
     if (!gGfxMinLock)
         gGfxMinLock = IOLockAlloc();
     gGfxMinPaused = 0;
-    int tongfangArg = 0;
-    gTongfangEcEnabled = PE_parse_boot_argn("-phxtongfangec", &tongfangArg, sizeof(tongfangArg)) != 0;
-    if (gTongfangEcEnabled) {
-        gEramDesc = IOMemoryDescriptor::withPhysicalAddress(kPhxEramPhys, kPhxEramLen, kIODirectionIn);
-        if (gEramDesc) {
-            gEramMap = gEramDesc->map();
-            if (gEramMap) {
-                gEramPtr = reinterpret_cast<const volatile uint8_t *>(gEramMap->getVirtualAddress());
-                const int initThm = gEramPtr[0x3F];
-                if (initThm >= 0 && initThm <= 2)
-                    gPhxEcThm = initThm;
-            }
+    gEramDesc = IOMemoryDescriptor::withPhysicalAddress(kPhxEramPhys, kPhxEramLen, kIODirectionIn);
+    if (gEramDesc) {
+        gEramMap = gEramDesc->map();
+        if (gEramMap) {
+            gEramPtr = reinterpret_cast<const volatile uint8_t *>(gEramMap->getVirtualAddress());
+            const int initThm = gEramPtr[0x3F];
+            if (initThm >= 0 && initThm <= 2)
+                gPhxEcThm = initThm;
         }
     }
     gPowerPaused = 0;
@@ -9038,6 +10872,7 @@ static void phxPowerStart(void) {
     gPhxAppliedCppcMhz = 0;
     gPhxAppliedCppcEpp = 0xFFFFFFFFu;
     gPhxAppliedCpuMode = -1;
+    gAlibAutoFsm.resetAll();
     gAlibCall = thread_call_allocate(phxAlibEntry, nullptr);
     gBoostApplyCall = thread_call_allocate(phxBoostApplyEntry, nullptr);
     gBoostExpireCall = thread_call_allocate(phxBoostExpireEntry, nullptr);
@@ -9049,8 +10884,8 @@ static void phxPowerStart(void) {
         clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
         thread_call_enter_delayed(gPowerThreadCall, deadline);
     }
-    IOLog("PhxBringup: build %u power & P-State engine scheduled (tongfang_ec=%s, eram=%s)\n",
-          PHX_KEXT_BUILD, gTongfangEcEnabled ? "enabled" : "disabled", gEramPtr ? "mapped" : "unmapped");
+    IOLog("PhxBringup: build 54 safe power & Zen 5 P-State engine scheduled (eram=%s)\n",
+          gEramPtr ? "mapped" : "unmapped");
     phxGovStart();
 }
 
@@ -9153,7 +10988,6 @@ static void phxPowerStop(void) {
     OSSafeReleaseNULL(gAcadService);
     OSSafeReleaseNULL(gLcbtService);
     gEramPtr = nullptr;
-    gTongfangEcEnabled = false;
     OSSafeReleaseNULL(gEramMap);
     OSSafeReleaseNULL(gEramDesc);
 }
@@ -9229,55 +11063,36 @@ static int phxpower_sysctl SYSCTL_HANDLER_ARGS {
     const bool charging = !discharging && (currMagRaw > 0 || bacg != 0);
     const bool full = acin && !charging && pct >= 99u;
 
+    // Aggregate Zen 5 (0..7) and Zen 5c (8..19) telemetry
     uint32_t z5SumMhz = 0, z5EffSum = 0, z5MaxMhz = 0, z5FidMax = 0, z5C0Sum = 0, z5Cnt = 0;
     uint32_t z5cSumMhz = 0, z5cEffSum = 0, z5cMaxMhz = 0, z5cFidMax = 0, z5cC0Sum = 0, z5cCnt = 0;
-    uint32_t z5First = kPhxMaxCpus, z5Last = 0;
-    uint32_t z5cFirst = kPhxMaxCpus, z5cLast = 0;
     uint32_t obsMin = 0, obsMax = 0;
     uint32_t p0Cnt = 0, p1Cnt = 0, p2Cnt = 0, boostCnt = 0;
-    uint32_t presentCnt = 0;
-    uint32_t minHiPerf = 0xFFu;
-    uint32_t maxHiPerf = 0u;
-    for (uint32_t cpuIdx = 0; cpuIdx < kPhxMaxCpus; cpuIdx++) {
-        const PhxCpuCoreTelemetry &coreInfo = gPhxCpu[cpuIdx];
-        if (!coreInfo.present) continue;
-        presentCnt++;
-        if (coreInfo.highestPerf && coreInfo.highestPerf < minHiPerf) minHiPerf = coreInfo.highestPerf;
-        if (coreInfo.highestPerf > maxHiPerf) maxHiPerf = coreInfo.highestPerf;
-    }
-    const bool isHybridTopo = (maxHiPerf > minHiPerf + 16u);
-    for (uint32_t cpuIdx = 0; cpuIdx < kPhxMaxCpus; cpuIdx++) {
-        const PhxCpuCoreTelemetry &coreInfo = gPhxCpu[cpuIdx];
-        if (!coreInfo.present) continue;
-        if (coreInfo.minMhz && (!obsMin || coreInfo.minMhz < obsMin)) obsMin = coreInfo.minMhz;
-        if (coreInfo.peakMhz > obsMax) obsMax = coreInfo.peakMhz;
-        if (coreInfo.pctl == 0) p0Cnt++;
-        else if (coreInfo.pctl == 1) p1Cnt++;
+    for (uint32_t i = 0; i < 20; i++) {
+        const PhxCpuCoreTelemetry &c = gPhxCpu[i];
+        if (!c.present) continue;
+        if (c.minMhz && (!obsMin || c.minMhz < obsMin)) obsMin = c.minMhz;
+        if (c.peakMhz > obsMax) obsMax = c.peakMhz;
+        if (c.pctl == 0) p0Cnt++;
+        else if (c.pctl == 1) p1Cnt++;
         else p2Cnt++;
-        if (!(coreInfo.hwcr & (1ull << 25))) boostCnt++;
-        const bool isPerfCore = !isHybridTopo || (coreInfo.highestPerf > minHiPerf + 8u);
-        if (isPerfCore) {
-            if (cpuIdx < z5First) z5First = cpuIdx;
-            z5Last = cpuIdx;
-            z5SumMhz += coreInfo.aperfMhz;
-            z5EffSum += coreInfo.effMhz;
-            if (coreInfo.aperfMhz > z5MaxMhz) z5MaxMhz = coreInfo.aperfMhz;
-            if (coreInfo.fidMhz > z5FidMax) z5FidMax = coreInfo.fidMhz;
-            z5C0Sum += coreInfo.c0Permil;
+        if (!(c.hwcr & (1ull << 25))) boostCnt++;
+        if (i < 8) {
+            z5SumMhz += c.aperfMhz;
+            z5EffSum += c.effMhz;
+            if (c.aperfMhz > z5MaxMhz) z5MaxMhz = c.aperfMhz;
+            if (c.fidMhz > z5FidMax) z5FidMax = c.fidMhz;
+            z5C0Sum += c.c0Permil;
             z5Cnt++;
         } else {
-            if (cpuIdx < z5cFirst) z5cFirst = cpuIdx;
-            z5cLast = cpuIdx;
-            z5cSumMhz += coreInfo.aperfMhz;
-            z5cEffSum += coreInfo.effMhz;
-            if (coreInfo.aperfMhz > z5cMaxMhz) z5cMaxMhz = coreInfo.aperfMhz;
-            if (coreInfo.fidMhz > z5cFidMax) z5cFidMax = coreInfo.fidMhz;
-            z5cC0Sum += coreInfo.c0Permil;
+            z5cSumMhz += c.aperfMhz;
+            z5cEffSum += c.effMhz;
+            if (c.aperfMhz > z5cMaxMhz) z5cMaxMhz = c.aperfMhz;
+            if (c.fidMhz > z5cFidMax) z5cFidMax = c.fidMhz;
+            z5cC0Sum += c.c0Permil;
             z5cCnt++;
         }
     }
-    const uint32_t totalThreads = presentCnt ? presentCnt : phxDetectLogicalCpuCount();
-    const uint32_t nomP0Mhz = __atomic_load_n(&gPhxNominalP0Mhz, __ATOMIC_ACQUIRE);
     const char *const modeNames[4] = { "native_ro", "auto_pstate", "powersave", "performance" };
     const PhxCpuCoreTelemetry &c0 = gPhxCpu[0];
 
@@ -9293,29 +11108,24 @@ static int phxpower_sysctl SYSCTL_HANDLER_ARGS {
                   (unsigned)gAcadHooked, (unsigned)gPsrHookHits,
                   (unsigned)gLastPsrRc, (unsigned)gLastPsrVal, (unsigned)gAcpiNotifiesSent);
     n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n),
-                  "cpu: mode=%d(%s) p0_nom=%uMHz pstates(P0/P1/P2)=%u/%u/%u boost_cores=%u/%u cppc_en=%u range_seen=%u..%uMHz | "
-                  "perf(%u..%u): c0_clk=%uMHz(max=%u,fid=%u) eff=%uMHz c0=%u.%u%% | "
-                  "compact(%u..%u): c0_clk=%uMHz(max=%u,fid=%u) eff=%uMHz c0=%u.%u%%\n",
-                  gPhxCpuMode, modeNames[gPhxCpuMode & 3], nomP0Mhz, p0Cnt, p1Cnt, p2Cnt, boostCnt, totalThreads,
+                  "cpu: mode=%d(%s) pstates(P0/P1/P2)=%u/%u/%u boost_cores=%u/20 cppc_en=%u range_seen=%u..%uMHz | "
+                  "zen5(0..7): c0_clk=%uMHz(max=%u,fid=%u) eff=%uMHz c0=%u.%u%% | "
+                  "zen5c(8..19): c0_clk=%uMHz(max=%u,fid=%u) eff=%uMHz c0=%u.%u%%\n",
+                  gPhxCpuMode, modeNames[gPhxCpuMode & 3], p0Cnt, p1Cnt, p2Cnt, boostCnt,
                   (unsigned)(c0.cppcEn & 1u), obsMin, obsMax,
-                  z5Cnt ? z5First : 0u, z5Cnt ? z5Last : 0u,
                   z5Cnt ? z5SumMhz / z5Cnt : 0u, z5MaxMhz, z5FidMax, z5Cnt ? z5EffSum / z5Cnt : 0u,
                   z5Cnt ? (z5C0Sum / z5Cnt) / 10u : 0u, z5Cnt ? (z5C0Sum / z5Cnt) % 10u : 0u,
-                  z5cCnt ? z5cFirst : 0u, z5cCnt ? z5cLast : 0u,
                   z5cCnt ? z5cSumMhz / z5cCnt : 0u, z5cMaxMhz, z5cFidMax, z5cCnt ? z5cEffSum / z5cCnt : 0u,
                   z5cCnt ? (z5cC0Sum / z5cCnt) / 10u : 0u, z5cCnt ? (z5cC0Sum / z5cCnt) % 10u : 0u);
     n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n), "cores_mhz:");
-    for (uint32_t cpuIdx = 0; cpuIdx < kPhxMaxCpus && n < (int)sizeof(b) - 48; cpuIdx++) {
-        if (!gPhxCpu[cpuIdx].present) continue;
-        n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n), " c%u=%u(P%llu)", cpuIdx,
-                      gPhxCpu[cpuIdx].aperfMhz, (unsigned long long)gPhxCpu[cpuIdx].pctl);
-    }
+    for (uint32_t i = 0; i < 20 && n < (int)sizeof(b) - 40; i++)
+        n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n), " c%u=%u(P%llu)", i, gPhxCpu[i].aperfMhz, (unsigned long long)gPhxCpu[i].pctl);
     n += snprintf(b + n, sizeof(b) - static_cast<size_t>(n), "\n");
     if (gPowerLock) IOLockUnlock(gPowerLock);
     return SYSCTL_OUT(req, b, static_cast<size_t>(n) + 1);
 }
 
-static char gCppcBuf[8192];
+static char gCppcBuf[5120];
 
 static int phxcppc_sysctl SYSCTL_HANDLER_ARGS {
     if (gPowerLock) IOLockLock(gPowerLock);

@@ -338,12 +338,19 @@ static int nvlog_is_important(const char *lineText) {
         !strncmp(lineText, "ws-shadow: WindowServer", 23) ||
         !strncmp(lineText, "ws-shadow: DCC ", 15) ||
         !strncmp(lineText, "ws-shadow: copy-out ", 20) ||
+        !strncmp(lineText, "ws-shadow direct fused:", 23) ||
+        !strncmp(lineText, "ws-shadow direct dirty:", 23) ||
+        !strncmp(lineText, "ws-shadow direct:", 17) ||
         !strncmp(lineText, "ws-shadow #1:", 13) ||
         !strncmp(lineText, "rt-shadow:", 10) ||
         !strncmp(lineText, "rt-shadow ", 10) ||
         !strncmp(lineText, "vk: rt-shadow", 13) ||
         !strncmp(lineText, "vk: snap-batch ", 15) ||
-        !strncmp(lineText, "self-snap #1:", 13)) {
+        !strncmp(lineText, "self-snap #1:", 13) ||
+        !strncmp(lineText, "ws_pcore:", 9) ||
+        !strncmp(lineText, "vk: hot-flags=", 14) ||
+        !strncmp(lineText, "vk: p3k-piggyback:", 18) ||
+        !strncmp(lineText, "p3k-piggyback:", 14)) {
         return 1;
     }
     if (nvlog_census_on() && (strstr(lineText, "census") || !strncmp(lineText, "self-snap ", 10) ||
@@ -1073,7 +1080,7 @@ static uint64_t nvmtl_rt_gate_working_set(uint64_t ws)
 + (void)load {
     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
     if (localtime_r(&now, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tm);
-    nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s", getpid(),
+    nvlog("NVMTLDevice +load (v1.2-preview) in pid %d (static class, image-owned) image %s at %s", getpid(),
           nvmtl_image_ident((const void *)nvmtl_image_ident, me, sizeof me), ts);
     // 2026-11-09: Load libvcnvt.dylib so its constructor unlocks CoreMedia's third-party decoder gate, sets
     // RADV_DARWIN_PROXY=1 for sandboxed browser GPU processes, and registers StrixVCNDecoder.bundle into VideoToolbox.
@@ -1778,9 +1785,21 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         if (!msFailed && msTook) clearReused();
         if (msFailed) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
     } else {
+    const int lazyHint =
+        nvmtl_vk_lazy_zero_fill_enabled() != 0 &&
+        d.storageMode == MTLStorageModePrivate &&
+        d.textureType == MTLTextureType2D &&
+        d.sampleCount <= 1 &&
+        d.arrayLength <= 1 &&
+        d.depth <= 1 &&
+        d.mipmapLevelCount <= 1 &&
+        (d.usage & MTLTextureUsageRenderTarget) != 0 &&
+        nvmtl_vk_format_is_color_attachment(vkf) != 0;
     nvmtl_vk_imgpool_scope(1);
+    nvmtl_vk_imgpool_lazy_hint(lazyHint);
     const int createFailed = nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i);
     const int tookKept = nvmtl_vk_imgpool_took();
+    nvmtl_vk_imgpool_lazy_hint(0);
     nvmtl_vk_imgpool_scope(0);
     if (!createFailed && tookKept) {
         const BOOL lazyZeroEligible =
@@ -2300,9 +2319,14 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     }
     extern void nvmtl_vk_imgpool_scope(int on);
     extern int nvmtl_vk_imgpool_took(void);
+    const int surfLazyHint =
+        nvmtl_vk_lazy_zero_fill_enabled() != 0 &&
+        nvmtl_vk_format_is_color_attachment(vkf) != 0;
     nvmtl_vk_imgpool_scope(1);
+    nvmtl_vk_imgpool_lazy_hint(surfLazyHint);
     const int createFailed = nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
     const int tookKept = nvmtl_vk_imgpool_took();
+    nvmtl_vk_imgpool_lazy_hint(0);
     nvmtl_vk_imgpool_scope(0);
     if (!createFailed && tookKept) {
         const BOOL lazyZeroEligible =
@@ -2933,6 +2957,35 @@ static void nvmtl_surface_keep(id dev, id<NSCopying> key, NVMTLTexture *texture)
               keepCount, host, priv >> 20, dropped, inserts, droppedAll);
     }
 }
+enum { NVMTL_WEAK_PRUNE_FLOOR = 256u, NVMTL_WEAK_PRUNE_INSERTS = 64u };
+typedef struct {
+    NSUInteger liveAfterPrune;
+    NSUInteger insertsSincePrune;
+} nvmtl_weak_prune_state;
+static char nvmtl_weak_prune_state_key;
+static nvmtl_weak_prune_state g_ws_shadow_prune_state;
+static nvmtl_weak_prune_state *nvmtl_weak_prune_state_for(NSMapTable *table) {
+    NSMutableData *stateData = objc_getAssociatedObject(table, &nvmtl_weak_prune_state_key);
+    if (!stateData) {
+        stateData = [NSMutableData dataWithLength:sizeof(nvmtl_weak_prune_state)];
+        objc_setAssociatedObject(table, &nvmtl_weak_prune_state_key, stateData, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return (nvmtl_weak_prune_state *)stateData.mutableBytes;
+}
+static void nvmtl_weak_table_prune_if_due(NSMapTable *table, nvmtl_weak_prune_state *pruneState) {
+    const NSUInteger tableCount = table.count;
+    if (tableCount <= NVMTL_WEAK_PRUNE_FLOOR) return;
+    const NSUInteger doubledLive = pruneState->liveAfterPrune * 2u;
+    const NSUInteger highWater = doubledLive > NVMTL_WEAK_PRUNE_FLOOR ? doubledLive : NVMTL_WEAK_PRUNE_FLOOR;
+    if (pruneState->insertsSincePrune < NVMTL_WEAK_PRUNE_INSERTS && tableCount <= highWater) return;
+    NSMutableArray *deadKeys = [NSMutableArray new];
+    for (id entryKey in table) {
+        if (![table objectForKey:entryKey]) [deadKeys addObject:entryKey];
+    }
+    for (id entryKey in deadKeys) [table removeObjectForKey:entryKey];
+    pruneState->liveAfterPrune = table.count;
+    pruneState->insertsSincePrune = 0;
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     const uint64_t wrapStartNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     g_imp_lockwait_ns = 0;
@@ -3014,20 +3067,8 @@ static void nvmtl_surface_keep(id dev, id<NSCopying> key, NVMTLTexture *texture)
                 objc_setAssociatedObject(self, &nvmtl_surface_cache_key, surfaceCache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
-        if (surfaceCache.count > 256u) {
-            NSMutableArray *deadKeys = [NSMutableArray new];
-            for (id cacheKey in surfaceCache) {
-                if (![surfaceCache objectForKey:cacheKey]) [deadKeys addObject:cacheKey];
-            }
-            for (id cacheKey in deadKeys) [surfaceCache removeObjectForKey:cacheKey];
-        }
-        if (wsShadows && wsShadows.count > 256u) {
-            NSMutableArray *deadShadowKeys = [NSMutableArray new];
-            for (id shadowKey in wsShadows) {
-                if (![wsShadows objectForKey:shadowKey]) [deadShadowKeys addObject:shadowKey];
-            }
-            for (id shadowKey in deadShadowKeys) [wsShadows removeObjectForKey:shadowKey];
-        }
+        if (surfaceCache.count > NVMTL_WEAK_PRUNE_FLOOR) nvmtl_weak_table_prune_if_due(surfaceCache, nvmtl_weak_prune_state_for(surfaceCache));
+        if (wsShadows && wsShadows.count > NVMTL_WEAK_PRUNE_FLOOR) nvmtl_weak_table_prune_if_due(wsShadows, &g_ws_shadow_prune_state);
         NVMTLTexture *foundBacking = key ? [surfaceCache objectForKey:key] : nil;
         if (foundBacking && !foundBacking->_vramOn) {
             foundBacking->_keepTick = ++g_surface_keep_tick;
@@ -3077,6 +3118,7 @@ static void nvmtl_surface_keep(id dev, id<NSCopying> key, NVMTLTexture *texture)
             }
             return alias;
         }
+        cachedShadow->_directNonShadowSeen = YES;
         nvlog("ws-shadow: surface %u wrapped as %zux%zu fmt %lu plane %lu, which its shadow cannot view - this wrapper uses the pages (may show a frame late)",
               (unsigned)IOSurfaceGetID(surf), width, height, (unsigned long)descriptor.pixelFormat, (unsigned long)plane);
     }
@@ -3127,9 +3169,11 @@ static void nvmtl_surface_keep(id dev, id<NSCopying> key, NVMTLTexture *texture)
                 if (created->_wsShadow && surf) {
                     if (!wsShadows) wsShadows = [NSMapTable strongToWeakObjectsMapTable];
                     [wsShadows setObject:created forKey:@(IOSurfaceGetID(surf))];
+                    g_ws_shadow_prune_state.insertsSincePrune++;
                 }
                 if (key && !created->_vramOn) {
                     [surfaceCache setObject:created forKey:key];
+                    nvmtl_weak_prune_state_for(surfaceCache)->insertsSincePrune++;
                     nvmtl_surface_keep(self, key, created);
                 }
             }
@@ -3563,7 +3607,7 @@ static _Atomic unsigned long g_liburl_hits, g_liburl_stores;
 // stat identity. WindowServer rebuilt its HDRProcessor 60 times in 20 s of hovering a YouTube HDR video, and each build
 // opened HDRProcessing's 3.3 MB default.metallib three times (SpatialResampler, DolbyVisionComposer,
 // DolbyVisionDisplayManagement): read, hashed and looked up again every time, a third of the 25-30 ms each build held the
-// compositor (sample, optimization86). A hit shares the translation's immutable dictionaries with a new library object;
+// compositor. A hit shares the translation's immutable dictionaries with a new library object;
 // each library keeps its own compiled-function table, label and associations. NVMTL_LIBFILE_MEMO=0 turns it off.
 static NSMutableDictionary<NSString *, NSArray *> *g_libfile_memo;
 static os_unfair_lock g_libfile_memo_lock = OS_UNFAIR_LOCK_INIT;
@@ -3739,7 +3783,7 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     const uint32_t x = nvmtl_function_spv_fnv(fn);
     // r86: once per process for the same SPIR-V, not once per function object. HDRProcessing makes a new function object
     // for Mac_hdr10_* on every HDRProcessor it builds, and the sha256 of the AIR text below was taken each time only to
-    // print this line again (7% of a WindowServer HDRProcessor build in the optimization86 sample).
+    // print this line again (measured ~7% of a WindowServer HDRProcessor build).
     {
         static NSMutableSet *seen; static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
         NSNumber *k = @(((unsigned long long)(uint8_t)stage[0] << 32) | x);
