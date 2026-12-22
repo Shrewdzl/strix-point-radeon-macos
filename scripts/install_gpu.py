@@ -35,7 +35,7 @@ KMUTIL_AUX_CMD = (
     "/System/Library/KernelCollections/BootKernelExtensions.kc",
     "--system-path",
     "/System/Library/KernelCollections/SystemKernelExtensions.kc",
-    "--aux-path",
+    "--auxiliary-path",
     "/Library/KernelCollections/AuxiliaryKernelExtensions.kc",
     "--allow-missing-kdk",
     "-z",
