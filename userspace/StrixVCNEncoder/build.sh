@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 FFMPEG_PREFIX="${FFMPEG_PREFIX:-/Users/Shared/gpu/ffmpeg}"
 DEFAULT_DECODER_LIBS="/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/StrixVCNDecoder.bundle/Contents/Libraries"
 FFMPEG_LIB_DIR="${FFMPEG_LIB_DIR:-${FFMPEG_PREFIX}/lib}"
-if [ ! -d "${FFMPEG_LIB_DIR}" ] && [ -d "${DEFAULT_DECODER_LIBS}" ]; then
+if { [ ! -f "${FFMPEG_LIB_DIR}/libavcodec.62.dylib" ] || [ ! -f "${FFMPEG_LIB_DIR}/libavutil.60.dylib" ]; } && [ -d "${DEFAULT_DECODER_LIBS}" ]; then
     FFMPEG_LIB_DIR="${DEFAULT_DECODER_LIBS}"
 fi
 BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/build}"
