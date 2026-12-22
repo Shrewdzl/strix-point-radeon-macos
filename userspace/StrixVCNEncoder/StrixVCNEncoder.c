@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef CFTypeRef CMBaseObjectRef;
@@ -219,6 +220,16 @@ typedef struct {
     Boolean opened_10bit;
     Boolean opened_full_range;
     Boolean invalidated;
+
+    int32_t opened_rc_mode;
+    int64_t opened_target_bps;
+    int64_t opened_max_bps;
+    int32_t opened_buf_bits;
+    int64_t opened_qp_val;
+    int32_t opened_fps_num;
+    int32_t opened_fps_den;
+    int32_t opened_gop_frames;
+    uint64_t last_reopen_ms;
 
     int32_t width;
     int32_t height;
@@ -845,6 +856,10 @@ static OSStatus create_h264_format_desc(StrixEncoderCtx *ctx, const uint8_t *ann
     if (err != noErr || !final_desc) {
         return err ? err : kVTVideoEncoderMalfunctionErr;
     }
+    if (ctx->format_desc && CMFormatDescriptionEqual(ctx->format_desc, final_desc)) {
+        CFRelease(final_desc);
+        return noErr;
+    }
     if (ctx->format_desc) {
         CFRelease(ctx->format_desc);
     }
@@ -905,6 +920,10 @@ static OSStatus create_hevc_format_desc(StrixEncoderCtx *ctx, const uint8_t *ann
     }
     if (err != noErr || !final_desc) {
         return err ? err : kVTVideoEncoderMalfunctionErr;
+    }
+    if (ctx->format_desc && CMFormatDescriptionEqual(ctx->format_desc, final_desc)) {
+        CFRelease(final_desc);
+        return noErr;
     }
     if (ctx->format_desc) {
         CFRelease(ctx->format_desc);
@@ -1012,6 +1031,10 @@ static OSStatus create_av1_format_desc(StrixEncoderCtx *ctx, const uint8_t *obu_
     if (err != noErr || !final_desc) {
         return err ? err : kVTVideoEncoderMalfunctionErr;
     }
+    if (ctx->format_desc && CMFormatDescriptionEqual(ctx->format_desc, final_desc)) {
+        CFRelease(final_desc);
+        return noErr;
+    }
     if (ctx->format_desc) {
         CFRelease(ctx->format_desc);
     }
@@ -1077,6 +1100,175 @@ static void choose_fps_rational(double fps_val, int32_t *fps_num_out, int32_t *f
     *fps_den_out = 1;
 }
 
+typedef struct {
+    int32_t rc_mode;
+    int64_t target_bps;
+    int64_t max_bps;
+    int32_t buf_bits;
+    int64_t qp_val;
+    int32_t fps_num;
+    int32_t fps_den;
+    int32_t gop_frames;
+} StrixRCConfig;
+
+enum {
+    STRIX_RC_DEFAULT_VBR = 0,
+    STRIX_RC_CBR = 1,
+    STRIX_RC_VBR = 2,
+    STRIX_RC_CQP = 3
+};
+
+#define STRIX_MAX_GOP_FRAMES 1024
+
+static uint64_t strix_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void compute_rc_config(const StrixEncoderCtx *ctx, StrixRCConfig *out) {
+    memset(out, 0, sizeof(*out));
+    choose_fps_rational(ctx->expected_frame_rate, &out->fps_num, &out->fps_den);
+
+    int32_t gop_frames = 60;
+    if (!ctx->allow_temporal_compression) {
+        gop_frames = 1;
+    } else if (ctx->max_keyframe_interval > 0) {
+        gop_frames = ctx->max_keyframe_interval;
+    } else if (ctx->max_keyframe_duration > 0.0) {
+        double fps_actual = (double)out->fps_num / (double)out->fps_den;
+        double dur_frames = ctx->max_keyframe_duration * fps_actual;
+        if (dur_frames >= (double)STRIX_MAX_GOP_FRAMES) {
+            gop_frames = STRIX_MAX_GOP_FRAMES;
+        } else if (dur_frames < 1.0) {
+            gop_frames = 1;
+        } else {
+            gop_frames = (int32_t)llround(dur_frames);
+        }
+    }
+    if (gop_frames < 1) {
+        gop_frames = 1;
+    }
+    if (gop_frames > STRIX_MAX_GOP_FRAMES) {
+        gop_frames = STRIX_MAX_GOP_FRAMES;
+    }
+    out->gop_frames = gop_frames;
+
+    if (ctx->constant_bitrate > 0) {
+        int64_t target_cbr = ctx->constant_bitrate;
+        if (target_cbr < 100000) {
+            target_cbr = 100000;
+        }
+        int64_t buf_sz = target_cbr;
+        if (buf_sz > 2000000000LL) {
+            buf_sz = 2000000000LL;
+        }
+        out->rc_mode = STRIX_RC_CBR;
+        out->target_bps = target_cbr;
+        out->max_bps = target_cbr;
+        out->buf_bits = (int32_t)buf_sz;
+    } else if (ctx->average_bitrate > 0 || ctx->data_rate_limit_bps > 0) {
+        int64_t target_vbr = ctx->average_bitrate > 0 ? ctx->average_bitrate : ctx->data_rate_limit_bps;
+        if (target_vbr < 100000) {
+            target_vbr = 100000;
+        }
+        out->rc_mode = STRIX_RC_VBR;
+        out->target_bps = target_vbr;
+        if (ctx->data_rate_limit_bps > 0) {
+            int64_t max_bps = ctx->data_rate_limit_bps > target_vbr ? ctx->data_rate_limit_bps : target_vbr;
+            int64_t buf_bits = ctx->data_rate_limit_buf_bits > 0 ? ctx->data_rate_limit_buf_bits : max_bps;
+            if (buf_bits > 2000000000LL) {
+                buf_bits = 2000000000LL;
+            }
+            out->max_bps = max_bps;
+            out->buf_bits = (int32_t)buf_bits;
+        }
+    } else if (ctx->has_quality) {
+        double clamped_q = ctx->quality_value;
+        if (clamped_q < 0.0) {
+            clamped_q = 0.0;
+        }
+        if (clamped_q > 1.0) {
+            clamped_q = 1.0;
+        }
+        int64_t qp_val = 24;
+        if (ctx->codec_type == kStrixCodecType_AV1) {
+            qp_val = llround(220.0 - clamped_q * 160.0);
+            if (qp_val < 20) {
+                qp_val = 20;
+            }
+            if (qp_val > 220) {
+                qp_val = 220;
+            }
+        } else {
+            qp_val = llround(51.0 - clamped_q * 39.0);
+            if (qp_val < 12) {
+                qp_val = 12;
+            }
+            if (qp_val > 51) {
+                qp_val = 51;
+            }
+        }
+        out->rc_mode = STRIX_RC_CQP;
+        out->qp_val = qp_val;
+    } else {
+        int64_t pixel_count = (int64_t)ctx->width * (int64_t)ctx->height;
+        int64_t default_bps = (pixel_count >= 3840LL * 2160LL) ? 20000000LL : ((pixel_count >= 1920LL * 1080LL) ? 8000000LL : 4000000LL);
+        out->rc_mode = STRIX_RC_DEFAULT_VBR;
+        out->target_bps = default_bps;
+    }
+}
+
+static Boolean rc_bps_changed_sig(int64_t old_v, int64_t new_v, Boolean *is_big_jump) {
+    if (old_v == new_v) {
+        return false;
+    }
+    if (old_v <= 0 || new_v <= 0) {
+        if (is_big_jump) {
+            *is_big_jump = true;
+        }
+        return true;
+    }
+    int64_t diff = (new_v > old_v) ? (new_v - old_v) : (old_v - new_v);
+    if (new_v >= old_v * 2 || old_v >= new_v * 2) {
+        if (is_big_jump) {
+            *is_big_jump = true;
+        }
+        return true;
+    }
+    return (diff * 100 >= old_v * 35);
+}
+
+static Boolean needs_dynamic_reopen(const StrixEncoderCtx *ctx, uint64_t now_ms) {
+    if (!ctx->encoder_opened || ctx->drained_eof) {
+        return false;
+    }
+    StrixRCConfig want;
+    compute_rc_config(ctx, &want);
+    if (want.rc_mode != ctx->opened_rc_mode) {
+        return true;
+    }
+    if (want.rc_mode == STRIX_RC_CQP) {
+        if (want.qp_val != ctx->opened_qp_val) {
+            return (now_ms - ctx->last_reopen_ms >= 2000);
+        }
+        return false;
+    }
+    Boolean big_jump = false;
+    Boolean bps_changed = rc_bps_changed_sig(ctx->opened_target_bps, want.target_bps, &big_jump);
+    Boolean max_changed = rc_bps_changed_sig(ctx->opened_max_bps, want.max_bps, &big_jump);
+    Boolean fps_changed = ((int64_t)want.fps_num * ctx->opened_fps_den != (int64_t)ctx->opened_fps_num * want.fps_den);
+    if (!bps_changed && !max_changed && !fps_changed) {
+        return false;
+    }
+    if (big_jump) {
+        return true;
+    }
+    return (now_ms - ctx->last_reopen_ms >= 2000);
+}
+
 static OSStatus open_ffmpeg_encoder(StrixEncoderCtx *ctx, Boolean use_10bit, Boolean full_range) {
     if (!ctx->vk_dev) {
         return kVTCouldNotFindVideoEncoderErr;
@@ -1119,9 +1311,10 @@ static OSStatus open_ffmpeg_encoder(StrixEncoderCtx *ctx, Boolean use_10bit, Boo
         return kVTAllocationFailedErr;
     }
 
-    int32_t fps_num = 30;
-    int32_t fps_den = 1;
-    choose_fps_rational(ctx->expected_frame_rate, &fps_num, &fps_den);
+    StrixRCConfig rc_cfg;
+    compute_rc_config(ctx, &rc_cfg);
+    int32_t fps_num = rc_cfg.fps_num;
+    int32_t fps_den = rc_cfg.fps_den;
 
     *(int32_t *)(avctx + 0x40) = STRIX_AV_CODEC_FLAG_GLOBAL_HEADER;
     *(int32_t *)(avctx + 0x54) = fps_den;
@@ -1149,81 +1342,25 @@ static OSStatus open_ffmpeg_encoder(StrixEncoderCtx *ctx, Boolean use_10bit, Boo
         }
     }
 
-    int32_t gop_frames = 60;
-    if (!ctx->allow_temporal_compression) {
-        gop_frames = 1;
-    } else if (ctx->max_keyframe_interval > 0) {
-        gop_frames = ctx->max_keyframe_interval;
-    } else if (ctx->max_keyframe_duration > 0.0) {
-        double fps_actual = (double)fps_num / (double)fps_den;
-        gop_frames = (int32_t)llround(ctx->max_keyframe_duration * fps_actual);
-        if (gop_frames < 1) {
-            gop_frames = 1;
-        }
-    }
-    *(int32_t *)(avctx + 0x14c) = gop_frames;
+    *(int32_t *)(avctx + 0x14c) = rc_cfg.gop_frames;
 
-    if (ctx->constant_bitrate > 0) {
-        int64_t target_cbr = ctx->constant_bitrate;
-        if (target_cbr < 100000) {
-            target_cbr = 100000;
-        }
-        *(int64_t *)(avctx + 0x38) = target_cbr;
-        *(int64_t *)(avctx + 0x1d0) = target_cbr;
-        int64_t buf_sz = target_cbr;
-        if (buf_sz > 2000000000LL) {
-            buf_sz = 2000000000LL;
-        }
-        *(int32_t *)(avctx + 0x1c0) = (int32_t)buf_sz;
+    if (rc_cfg.rc_mode == STRIX_RC_CBR) {
+        *(int64_t *)(avctx + 0x38) = rc_cfg.target_bps;
+        *(int64_t *)(avctx + 0x1d0) = rc_cfg.max_bps;
+        *(int32_t *)(avctx + 0x1c0) = rc_cfg.buf_bits;
         av_opt_set(avctx, "rc_mode", "cbr", STRIX_AV_OPT_SEARCH_CHILDREN);
-    } else if (ctx->average_bitrate > 0 || ctx->data_rate_limit_bps > 0) {
-        int64_t target_vbr = ctx->average_bitrate > 0 ? ctx->average_bitrate : ctx->data_rate_limit_bps;
-        if (target_vbr < 100000) {
-            target_vbr = 100000;
-        }
-        *(int64_t *)(avctx + 0x38) = target_vbr;
-        if (ctx->data_rate_limit_bps > 0) {
-            int64_t max_bps = ctx->data_rate_limit_bps > target_vbr ? ctx->data_rate_limit_bps : target_vbr;
-            int64_t buf_bits = ctx->data_rate_limit_buf_bits > 0 ? ctx->data_rate_limit_buf_bits : max_bps;
-            if (buf_bits > 2000000000LL) {
-                buf_bits = 2000000000LL;
-            }
-            *(int64_t *)(avctx + 0x1d0) = max_bps;
-            *(int32_t *)(avctx + 0x1c0) = (int32_t)buf_bits;
+    } else if (rc_cfg.rc_mode == STRIX_RC_VBR) {
+        *(int64_t *)(avctx + 0x38) = rc_cfg.target_bps;
+        if (rc_cfg.max_bps > 0) {
+            *(int64_t *)(avctx + 0x1d0) = rc_cfg.max_bps;
+            *(int32_t *)(avctx + 0x1c0) = rc_cfg.buf_bits;
         }
         av_opt_set(avctx, "rc_mode", "vbr", STRIX_AV_OPT_SEARCH_CHILDREN);
-    } else if (ctx->has_quality) {
-        double clamped_q = ctx->quality_value;
-        if (clamped_q < 0.0) {
-            clamped_q = 0.0;
-        }
-        if (clamped_q > 1.0) {
-            clamped_q = 1.0;
-        }
-        int64_t qp_val = 24;
-        if (ctx->codec_type == kStrixCodecType_AV1) {
-            qp_val = llround(220.0 - clamped_q * 160.0);
-            if (qp_val < 20) {
-                qp_val = 20;
-            }
-            if (qp_val > 220) {
-                qp_val = 220;
-            }
-        } else {
-            qp_val = llround(51.0 - clamped_q * 39.0);
-            if (qp_val < 12) {
-                qp_val = 12;
-            }
-            if (qp_val > 51) {
-                qp_val = 51;
-            }
-        }
+    } else if (rc_cfg.rc_mode == STRIX_RC_CQP) {
         av_opt_set(avctx, "rc_mode", "cqp", STRIX_AV_OPT_SEARCH_CHILDREN);
-        av_opt_set_int(avctx, "qp", qp_val, STRIX_AV_OPT_SEARCH_CHILDREN);
+        av_opt_set_int(avctx, "qp", rc_cfg.qp_val, STRIX_AV_OPT_SEARCH_CHILDREN);
     } else {
-        int64_t pixel_count = (int64_t)ctx->width * (int64_t)ctx->height;
-        int64_t default_bps = (pixel_count >= 3840LL * 2160LL) ? 20000000LL : ((pixel_count >= 1920LL * 1080LL) ? 8000000LL : 4000000LL);
-        *(int64_t *)(avctx + 0x38) = default_bps;
+        *(int64_t *)(avctx + 0x38) = rc_cfg.target_bps;
         av_opt_set(avctx, "rc_mode", "vbr", STRIX_AV_OPT_SEARCH_CHILDREN);
     }
 
@@ -1322,6 +1459,15 @@ static OSStatus open_ffmpeg_encoder(StrixEncoderCtx *ctx, Boolean use_10bit, Boo
     ctx->pkt = pkt;
     ctx->opened_10bit = use_10bit;
     ctx->opened_full_range = full_range;
+    ctx->opened_rc_mode = rc_cfg.rc_mode;
+    ctx->opened_target_bps = rc_cfg.target_bps;
+    ctx->opened_max_bps = rc_cfg.max_bps;
+    ctx->opened_buf_bits = rc_cfg.buf_bits;
+    ctx->opened_qp_val = rc_cfg.qp_val;
+    ctx->opened_fps_num = rc_cfg.fps_num;
+    ctx->opened_fps_den = rc_cfg.fps_den;
+    ctx->opened_gop_frames = rc_cfg.gop_frames;
+    ctx->last_reopen_ms = strix_monotonic_ms();
     ctx->encoder_opened = true;
     ctx->drained_eof = false;
 
@@ -1775,7 +1921,11 @@ static OSStatus drain_encoded_packets(StrixEncoderCtx *ctx, int *emitted_count_o
         if (attach_arr && CFArrayGetCount(attach_arr) > 0) {
             CFMutableDictionaryRef attach_dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attach_arr, 0);
             if (attach_dict) {
-                CFDictionarySetValue(attach_dict, kCMSampleAttachmentKey_NotSync, is_keyframe ? kCFBooleanFalse : kCFBooleanTrue);
+                if (is_keyframe) {
+                    CFDictionaryRemoveValue(attach_dict, kCMSampleAttachmentKey_NotSync);
+                } else {
+                    CFDictionarySetValue(attach_dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+                }
                 CFDictionarySetValue(attach_dict, kCMSampleAttachmentKey_DependsOnOthers, is_keyframe ? kCFBooleanFalse : kCFBooleanTrue);
             }
         }
@@ -2350,12 +2500,23 @@ static OSStatus enc_encode_frame(
     Boolean src_full_range = (pix_fmt == kStrixPixelFormat_420f || pix_fmt == kStrixPixelFormat_xf20 || pix_fmt == kStrixPixelFormat_f420);
     Boolean need_10bit = (ctx->codec_type != kCMVideoCodecType_H264) && (src_10bit || ctx->want_10bit);
 
-    if (!ctx->encoder_opened || ctx->drained_eof ||
+    Boolean force_reopen_kf = false;
+    Boolean dyn_reopen = needs_dynamic_reopen(ctx, strix_monotonic_ms());
+    if (!ctx->encoder_opened || ctx->drained_eof || dyn_reopen ||
         (ctx->frames_submitted == 0 && (need_10bit != ctx->opened_10bit || src_full_range != ctx->opened_full_range))) {
+        if (dyn_reopen && ctx->avctx && ctx->pending_count > 0) {
+            int flush_rc = avcodec_send_frame(ctx->avctx, NULL);
+            if (flush_rc >= 0 || flush_rc == STRIX_AVERROR_EOF) {
+                (void)drain_encoded_packets(ctx, NULL);
+            }
+        }
         OSStatus open_err = open_ffmpeg_encoder(ctx, need_10bit, src_full_range);
         if (open_err != noErr) {
             pthread_mutex_unlock(&ctx->mutex);
             return open_err;
+        }
+        if (dyn_reopen) {
+            force_reopen_kf = true;
         }
     }
 
@@ -2376,10 +2537,13 @@ static OSStatus enc_encode_frame(
         return kVTVideoEncoderMalfunctionErr;
     }
 
-    Boolean force_keyframe = false;
+    Boolean force_keyframe = force_reopen_kf;
     if (frame_props) {
+        Boolean req_kf = false;
         CFTypeRef kf_val = CFDictionaryGetValue(frame_props, kVTEncodeFrameOptionKey_ForceKeyFrame);
-        (void)cf_get_bool(kf_val, &force_keyframe);
+        if (cf_get_bool(kf_val, &req_kf) && req_kf) {
+            force_keyframe = true;
+        }
     }
 
     int64_t seq_id = ctx->next_seq_id++;
